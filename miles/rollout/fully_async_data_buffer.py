@@ -8,6 +8,7 @@ Every group-level decision lives here — what to keep, what to hand to
 """
 
 import asyncio
+import copy
 import logging
 import time
 from abc import ABC, abstractmethod
@@ -30,7 +31,6 @@ from miles.rollout.filter_hub.common_filters import (
 )
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.function_registry import load_function
-from miles.utils.tracking_utils import tracking
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -122,6 +122,9 @@ class DataBuffer(ABC):
     def state_dict(self) -> Any:
         raise NotImplementedError(f"{type(self).__name__} must implement state_dict() for checkpointing")
 
+    def snapshot_for_background_save(self) -> Any:
+        return copy.deepcopy(self.state_dict())
+
     def load_state_dict(self, state: Any) -> None:
         raise NotImplementedError(f"{type(self).__name__} must implement load_state_dict() for checkpointing")
 
@@ -185,6 +188,7 @@ class DefaultDataBuffer(DataBuffer):
 
         self._metric_gatherer = MetricGatherer()
         self._terminal_infra_failures: Counter[str] = Counter()
+        self._last_overlength_event = {}
         self._terminal_infra_total: Counter[str] = Counter()
         self._critic_overlength_drops = 0
         self._metric_critic_overlength_drops = 0
@@ -245,7 +249,7 @@ class DefaultDataBuffer(DataBuffer):
                 event["critic_overlength/sample_index"] = prompt.index
             if isinstance(meta.get("source_index"), int):
                 event["critic_overlength/source_index"] = meta["source_index"]
-            tracking.log(self._args, event, step_key="critic_overlength/dropped")
+            self._last_overlength_event = event
 
         if dropped:
             SampleOwnershipRecorder.log_dropped_samples(
@@ -272,10 +276,6 @@ class DefaultDataBuffer(DataBuffer):
         if failures:
             self._terminal_infra_failures.update(failures)
             self._terminal_infra_total.update(failures)
-            tracking.log(self._args, {
-                "infra/failed_draws": self._terminal_infra_total.total(),
-                **{f"infra/by_type/{kind}": self._terminal_infra_total[kind] for kind in failures},
-            }, step_key="infra/failed_draws")
             SampleOwnershipRecorder.log_dropped_samples(
                 args=self._args, samples=[p for i, p in enumerate(input.prompt_group) if i not in kept_indices],
                 reason="terminal_infrastructure",
@@ -422,6 +422,28 @@ class DefaultDataBuffer(DataBuffer):
             return _BufferCheckpoint(entries, self._critic_overlength_drops, self._metric_critic_overlength_drops)
         return entries
 
+    def snapshot_for_background_save(self):
+        state = self.state_dict()
+        # Custom drain callbacks can edit generated arrays in place.
+        if any(getattr(self._args, hook, None) for hook in (
+            "rollout_sample_filter_path", "custom_rollout_log_function_path",
+            "custom_reward_post_process_path", "custom_convert_samples_to_train_data_path",
+        )):
+            return copy.deepcopy(state)
+        # Native consumers read or rebind finished payloads. Freeze sample shells,
+        # retry prompts and metadata together, preserving shared sibling histories.
+        memo = {}
+        for entry in self._buffer:
+            for sample in iter_samples(entry.group):
+                for field in (
+                    "tokens", "loss_mask", "rollout_log_probs", "rollout_topk_token_ids",
+                    "rollout_topk_log_probs", "rollout_sampling_mask", "critic_tokens",
+                    "critic_loss_mask", "critic_segments",
+                ):
+                    if (payload := getattr(sample, field, None)) is not None:
+                        memo[id(payload)] = payload
+        return copy.deepcopy(state, memo)
+
     def load_state_dict(self, state: list[DataBufferInput] | _BufferCheckpoint) -> None:
         assert not self._buffer
         if isinstance(state, _BufferCheckpoint):
@@ -462,6 +484,10 @@ class DefaultDataBuffer(DataBuffer):
     def get_metrics(self, trainer_model_id: str | None = None) -> dict[str, float]:
         prefix = "rollout/fully_async/"
         metrics = {
+            **self._last_overlength_event,
+            "critic_overlength/dropped": self._critic_overlength_drops,
+            "infra/failed_draws": self._terminal_infra_total.total(),
+            **{f"infra/by_type/{kind}": n for kind, n in self._terminal_infra_total.items()},
             f"{prefix}critic_overlength_dropped": self._metric_critic_overlength_drops,
             f"{prefix}terminal_infra_failures": self._terminal_infra_failures.total(),
             **{f"{prefix}terminal_infra_failures/{kind}": n for kind, n in self._terminal_infra_failures.items()},
@@ -503,6 +529,7 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
         self._metric_critic_overlength_drops = 0
+        self._last_overlength_event = {}
         self._terminal_infra_failures.clear()
         self._metric_aborted_groups = self._metric_stale_groups = 0
         return metrics

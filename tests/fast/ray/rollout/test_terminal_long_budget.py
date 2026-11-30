@@ -113,14 +113,16 @@ async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
     assert sum(map(sum, [s.loss_mask for s in agent.trace.segments])) == agent.trace.generated_tokens
 
 
-    assert all("[Episode budget:" not in prompt for prompt in prompts[:2])
-    assert f"[Episode budget: {halfway:,} of {2 * halfway:,}" in prompts[2]
+    assert all("[Harness notice, not terminal output]" not in prompt for prompt in prompts[:2])
+    assert f"({halfway:,} of {2 * halfway:,} generated tokens" in prompts[2]
+    assert "A submission that fails the tests scores the same as running out" in prompts[2]
     assert "ETL progress" in prompts[2] and "Verify the files" in prompts[2]
     assert "private reasoning" not in prompts[2] and "<|im_end|>" not in prompts[2]
     assert "<commands>" not in prompts[2]
-    assert "[Episode budget:" in tokenizer.decode(agent.trace.critic_segments[-1].tokens)
+    assert "[Harness notice, not terminal output] WARNING:" in tokenizer.decode(agent.trace.critic_segments[-1].tokens)
     await chat.chat("next observation")
-    assert prompts[3].count("[Episode budget:") == 1
+    assert prompts[3].count("[Harness notice, not terminal output] WARNING:") == 1
+    assert "[Harness notice, not terminal output] [Episode budget:" in prompts[3]
 
     agent._llm.session.messages.append({"role": "user", "content": "keep this observation" * 800})
     async def empty_summary(prompt, limit):

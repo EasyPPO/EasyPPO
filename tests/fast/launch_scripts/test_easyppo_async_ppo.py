@@ -368,7 +368,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     assert "--filter-truncated-in-actor-loss" not in args and "--skip-eval-before-train" not in args
     expected = {"--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 122880, "--critic-max-tokens-per-gpu": 204800,
                 "--global-batch-size": 384, "--rollout-batch-size": 32, "--n-samples-per-prompt": 12,
-                "--async-max-concurrent-samples": 1000, "--async-data-buffer-capacity-factor": 4, "--max-weight-staleness": 2,
+                "--async-max-concurrent-samples": 600, "--async-data-buffer-capacity-factor": 4, "--max-weight-staleness": 2,
                 "--terminal-train-workers-per-node": 32, "--terminal-eval-workers-per-node": 4,
                 "--eval-max-concurrent-trials-per-gpu": 64, "--eval-sglang-max-running-requests": 64,
                 "--sglang-max-running-requests": 512,

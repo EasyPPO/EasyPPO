@@ -470,7 +470,7 @@ def test_terminal_storage_uses_v2_and_default_gpu_preemption(monkeypatch):
             assert options["retries"] == 0
     command = config.command()
     assert "--async-save" in command
-    assert command[command.index("--save-interval") + 1] == "1"
+    assert command[command.index("--save-interval") + 1] == "5"
     assert command[command.index("--max-keep") + 1] == "3"
 
 

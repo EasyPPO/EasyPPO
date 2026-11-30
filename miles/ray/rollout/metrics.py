@@ -418,7 +418,9 @@ def _compute_passrate_from_samples(args, all_samples: list[Sample]) -> dict[str,
     if group_size <= 1:
         return {}
 
-    groups = group_by(all_samples, lambda s: s.group_index)
+    # Compacted rows repeat the reward of their original draw.
+    episodes = {_get_rollout_key(s, i): s for i, s in enumerate(all_samples)}
+    groups = group_by(episodes.values(), lambda s: s.group_index)
     completed_groups = [g for g in groups.values() if len(g) == group_size]
     if len(completed_groups) < len(groups):
         logger.warning(

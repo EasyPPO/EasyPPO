@@ -59,7 +59,7 @@ class ScriptArgs(async_ppo.ScriptArgs):
     sglang_mem_fraction_static: float = 0.92
     eval_trials_per_gpu: int = 64
     sglang_server_concurrency: int = 512
-    async_max_concurrent_samples: int = 1000
+    async_max_concurrent_samples: int = 600
 
     def __post_init__(self):
         if self.critic_return_std_floor is None:
@@ -188,6 +188,9 @@ def main(default_mode=None):
             "--terminal-eval-workers-per-node", "4",
             "--terminal-archive-trials",
             "--observe-training-entropy",
+            "--log-passrate",
+            "--log-multi-turn",
+            "--balance-data",
             "--allow-partial-train-step",
             "--eval-max-concurrent-trials-per-gpu", str(args.eval_trials_per_gpu),
             *(("--eval-sglang-max-running-requests", str(args.eval_trials_per_gpu)) if args.eval_num_gpus else ()),

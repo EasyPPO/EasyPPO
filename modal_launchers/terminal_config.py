@@ -25,7 +25,7 @@ class TerminalConfig:
     wandb_entity: str = "nan-playground"
     max_keep: int = ScriptArgs.max_keep
     # Preemptible Modal jobs publish a recovery point after every completed batch.
-    save_interval: int = 1
+    save_interval: int = 5
     data_revision: str = "e2215165c"
     image: str = json.loads((Path(__file__).resolve().parents[1] / "release-lock.json").read_text())["base_image"]
 

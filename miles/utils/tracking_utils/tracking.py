@@ -4,6 +4,7 @@ import torch
 
 from miles.utils.audit_utils.event_logger.logger import get_event_logger, is_event_logger_initialized
 from miles.utils.audit_utils.event_logger.models import MetricEvent
+from miles.utils.metric_utils import compute_rollout_step
 
 from .base import (
     MilesDashboardBackend,
@@ -50,6 +51,12 @@ def log(args, metrics, step_key: str):
     if is_event_logger_initialized():
         serializable_metrics = {k: (v.item() if isinstance(v, torch.Tensor) else v) for k, v in metrics.items()}
         get_event_logger().log(MetricEvent, {"metrics": serializable_metrics}, print_log=False)
+
+
+def log_rollout_perf(args, rollout_id: int, **metrics: float) -> None:
+    values = {f"perf/{name}": value for name, value in metrics.items()}
+    values["rollout/step"] = compute_rollout_step(args, rollout_id)
+    log(args, values, step_key="rollout/step")
 
 
 def finish_tracking():

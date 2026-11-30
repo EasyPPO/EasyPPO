@@ -82,7 +82,7 @@ class MilesTerminalLLM(BaseLLM):
         self.session._eos_token_ids |= self._stop_ids
         self._last_request = None
         self._prepared_request = None
-        self._episode_budget_notified = False
+        self._episode_budget_warned_at: set[int] = set()
 
     def get_model_context_limit(self):
         return self.session.options.max_context_tokens
@@ -110,6 +110,34 @@ class MilesTerminalLLM(BaseLLM):
             ids = ids[:ids.index(tool_call)]
         return decode(ids).strip(), reasoning
 
+    def _episode_budget_notice(self, prompt: str, used: int, budget: int) -> str:
+        # Mirror TorchTitan checked-style notices at 50% and 80% of total episode
+        # generation budget (across all segments and summaries), with per-turn status lines.
+        if budget <= 0 or 2 * used < budget:
+            return ""
+        if prompt.strip() == "Are you sure you want to mark the task as complete?":
+            return ""
+        pct = min(100, round(100 * used / budget))
+        left = max(0, budget - used)
+        due = {50}
+        if 5 * used >= 4 * budget:
+            due.add(80)
+        warn = not due <= self._episode_budget_warned_at
+        self._episode_budget_warned_at.update(due)
+        if warn:
+            return (
+                f"[Harness notice, not terminal output] WARNING: You have used {pct}% of your "
+                f"episode generation budget ({used:,} of {budget:,} generated tokens across all "
+                f"actions and summaries; about {left:,} remain). If it runs out, the episode ends "
+                "before you can submit and the task counts as failed. Avoid commands that print "
+                "large output and keep working efficiently. A submission that fails the tests "
+                "scores the same as running out, so mark the task complete only once your checks pass."
+            )
+        return (
+            f"[Harness notice, not terminal output] [Episode budget: {pct}% used "
+            f"({used:,} of {budget:,}), about {left:,} tokens remain]"
+        )
+
     async def call(self, prompt, message_history=None, **kwargs):
         session = self.session
         history = list(message_history or [])
@@ -129,20 +157,13 @@ class MilesTerminalLLM(BaseLLM):
                 session.original_messages = messages.copy()
             session.messages = messages
             await session._compact()
-            used = session.trace.generated_tokens
-            budget = session.options.max_total_tokens
-            if not self._episode_budget_notified and 2 * used >= budget:
-                notice = (
-                    f"[Episode budget: {used:,} of {budget:,} generated tokens used; "
-                    f"{max(0, budget - used):,} remain across all future actions and summaries. "
-                    "Prioritize verification and submission.]"
-                )
+            notice = self._episode_budget_notice(prompt, session.trace.generated_tokens, session.options.max_total_tokens)
+            if notice:
                 last = session.messages[-1]
                 session.messages[-1] = {**last, "content": last["content"] + "\n\n" + notice}
                 if session.options.compaction == "summary" and session.trace.next_critic_prompt is not None:
                     # The full-history critic replaces the actor resume prompt at this boundary.
                     session.trace.next_critic_prompt = session._encode([{"role": "user", "content": notice}])
-                self._episode_budget_notified = True
             self._prepared_request = request
 
         result = await session._complete(session.messages, limit=self.get_model_output_limit(), kind="action")

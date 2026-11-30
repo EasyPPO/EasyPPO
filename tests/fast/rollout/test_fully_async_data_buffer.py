@@ -517,10 +517,6 @@ class TestPutTimeFilters:
         group = _make_finished_group(1)
         group[-1].status = Sample.Status.ABORTED
         group[-1].metadata["terminal_infra_failure_type"] = "NewRemoteError"
-        logged = []
-        monkeypatch.setattr("miles.rollout.fully_async_data_buffer.tracking.log",
-                            lambda args, metrics, step_key: logged.append(metrics))
-
         await _put(under_test.buffer, group)
 
         assert under_test.unused == []
@@ -531,7 +527,7 @@ class TestPutTimeFilters:
         metrics = under_test.buffer.get_metrics()
         assert metrics["rollout/fully_async/terminal_infra_failures"] == 1
         assert metrics["rollout/fully_async/terminal_infra_failures/NewRemoteError"] == 1
-        assert logged == [{"infra/failed_draws": 1, "infra/by_type/NewRemoteError": 1}]
+        assert metrics["infra/failed_draws"] == metrics["infra/by_type/NewRemoteError"] == 1
         assert under_test.buffer.get_metrics()["rollout/fully_async/terminal_infra_failures"] == 0
 
     async def test_a_group_rejected_by_the_dynamic_filter_never_reaches_the_unused_handler(self) -> None:
@@ -545,7 +541,6 @@ class TestPutTimeFilters:
 
     async def test_empty_infrastructure_group_is_skipped_while_consumer_waits(self, monkeypatch):
         under_test = _make_buffer(async_data_buffer_capacity_factor=1.0)
-        monkeypatch.setattr("miles.rollout.fully_async_data_buffer.tracking.log", lambda *a, **kw: None)
         waiting = asyncio.create_task(_get_one(under_test.buffer))
         failed = _make_finished_group(1, status=Sample.Status.ABORTED)
         for draw in failed:
@@ -656,7 +651,6 @@ async def test_filtered_batch_below_dp_minimum_is_skipped_as_a_unit(monkeypatch)
     buffer = _make_buffer(critic_context_mode="full_detach", critic_max_tokens_per_gpu=8,
                           allow_partial_train_step=True, actor_num_nodes=1, actor_num_gpus_per_node=2,
                           tensor_model_parallel_size=1, max_weight_staleness=2).buffer
-    monkeypatch.setattr(fully_async_data_buffer.tracking, "log", lambda *a, **kw: None)
     groups = [_make_finished_group(i, weight_version=version) for i, version in enumerate([2, 5, 5, 5])]
     groups[1][0].metadata["terminal_infra_failure_type"] = "ImageBuildError"
     groups[1][0].status = Sample.Status.ABORTED
@@ -673,7 +667,6 @@ async def test_short_batch_keeps_next_prompt_intact(monkeypatch, restored):
     options = dict(critic_context_mode="full_detach", critic_max_tokens_per_gpu=8, allow_partial_train_step=True,
                    actor_num_nodes=1, actor_num_gpus_per_node=1, tensor_model_parallel_size=1)
     buffer = _make_buffer(**options).buffer
-    monkeypatch.setattr(fully_async_data_buffer.tracking, "log", lambda *a, **kw: None)
     groups = [_make_finished_group(i) for i in range(3)]
     for group, lengths in zip(groups, [(9, 9), (8, 9), (8, 8)], strict=True):
         for row, length in zip(group, lengths, strict=True):
@@ -697,8 +690,6 @@ async def test_history_limit_drops_one_whole_draw_and_refills(monkeypatch, resto
     limit = 240 * 1024
     under_test = _make_buffer(critic_context_mode=mode, critic_max_tokens_per_gpu=limit)
     buffer = under_test.buffer
-    events = []
-    monkeypatch.setattr(fully_async_data_buffer.tracking, "log", lambda args, event, step_key: events.append(event))
     prompts = _make_finished_group(1)
     draws = []
     for excess, prompt in enumerate(prompts):
@@ -725,18 +716,20 @@ async def test_history_limit_drops_one_whole_draw_and_refills(monkeypatch, resto
     saved = buffer.state_dict()
     assert saved.entries[0].group == [refill[1]]
     assert under_test.unused == []
-    assert events == [{"critic_overlength/dropped": 1, "critic_overlength/tokens": limit + 1,
-                       "critic_overlength/limit": limit, "critic_overlength/sample_index": 11,
-                       "critic_overlength/source_index": 7}]
+    metrics = buffer.get_metrics()
+    assert {k: v for k, v in metrics.items() if k.startswith("critic_overlength/")} == {
+        "critic_overlength/dropped": 1, "critic_overlength/tokens": limit + 1,
+        "critic_overlength/limit": limit, "critic_overlength/sample_index": 11, "critic_overlength/source_index": 7,
+    }
     assert "example__1" in caplog.text
     metric = "rollout/fully_async/critic_overlength_dropped"
-    assert buffer.get_metrics()[metric] == 1
+    assert metrics[metric] == 1
     assert buffer.get_metrics()[metric] == 0
     resumed = _make_buffer(critic_context_mode=mode, critic_max_tokens_per_gpu=limit).buffer
     resumed.load_state_dict(saved)
     assert resumed.get_metrics()[metric] == 1
     await resumed.put(DataBufferInput(prompt_group=prompts, group=draws))
-    assert events[-1]["critic_overlength/dropped"] == 2
+    assert resumed.get_metrics()["critic_overlength/dropped"] == 2
 
 
 @pytest.mark.parametrize("mode,kept", [("full_history", False), ("actor-summary", True)])

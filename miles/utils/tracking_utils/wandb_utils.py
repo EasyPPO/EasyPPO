@@ -162,14 +162,10 @@ def init_wandb_secondary(args, router_addr=None):
 def _init_wandb_common():
     wandb.define_metric("train/step")
     wandb.define_metric("train/*", step_metric="train/step")
+    wandb.define_metric("critic_train/step")
+    wandb.define_metric("critic_train/*", step_metric="critic_train/step")
     wandb.define_metric("rollout/step")
-    wandb.define_metric("rollout/*", step_metric="rollout/step")
-    wandb.define_metric("multi_turn/*", step_metric="rollout/step")
-    wandb.define_metric("passrate/*", step_metric="rollout/step")
-    wandb.define_metric("critic_overlength/dropped")
-    wandb.define_metric("critic_overlength/*", step_metric="critic_overlength/dropped")
-    wandb.define_metric("infra/failed_draws")
-    wandb.define_metric("infra/*", step_metric="infra/failed_draws")
+    for group in ("rollout", "critic", "perf", "multi_turn", "passrate", "critic_overlength", "infra"):
+        wandb.define_metric(f"{group}/*", step_metric="rollout/step")
     wandb.define_metric("eval/step")
     wandb.define_metric("eval/*", step_metric="eval/step")
-    wandb.define_metric("perf/*", step_metric="rollout/step")

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 
 from miles.backends.training_utils.checkpoint.joint_checkpoint import (
     add_checkpoint_arguments,
@@ -21,6 +22,8 @@ from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.orchestration_utils import init_orchestration_script
+
+from miles.utils.tracking_utils.tracking import log_rollout_perf
 
 logger = logging.getLogger(__name__)
 
@@ -92,9 +95,11 @@ async def train(args, *, disposer: Disposer):
         return cell
 
     async def publish_pending(rollout_id, cells):
+        started = time.monotonic()
         await rollout_executor.finish_rollout_save()
         for model, cell in zip((actor_model, critic_model), cells, strict=True):
             await model.finish_async_checkpoint(*cell)
+        log_rollout_perf(args, rollout_id, checkpoint_drain_wait_time=time.monotonic() - started)
         finalize_checkpoint(args, rollout_id, max_keep)
 
     async def offload_train():

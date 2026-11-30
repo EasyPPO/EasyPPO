@@ -3,6 +3,7 @@
 import logging
 import re
 import shutil
+import time
 from pathlib import Path
 
 from miles.backends.training_utils.checkpoint import compute_rollout_checkpoint_dir
@@ -12,6 +13,7 @@ from miles.backends.training_utils.checkpoint.tracker import (
 )
 from miles.utils.file_utils import atomic_write_text
 from miles.utils.function_registry import load_function
+from miles.utils.tracking_utils.tracking import log_rollout_perf
 
 logger = logging.getLogger(__name__)
 
@@ -74,9 +76,12 @@ def recover_checkpoint(args) -> None:
             shutil.rmtree(path)
 
 
-def _commit_storage(args) -> None:
+def _commit_storage(args) -> float:
     if hook := getattr(args, "checkpoint_commit_hook", None):
+        started = time.monotonic()
         load_function(hook)()
+        return time.monotonic() - started
+    return 0.0
 
 
 def prepare_rollout_checkpoint(args) -> None:
@@ -88,7 +93,7 @@ def prepare_rollout_checkpoint(args) -> None:
 def finalize_checkpoint(args, rollout_id: int, max_keep: int) -> None:
     # All remote writers must publish their shards and trackers before the
     # driver inspects completeness on its own filesystem view.
-    _commit_storage(args)
+    commit_time = _commit_storage(args)
     roots = (Path(args.save), Path(args.critic_save))
     if any(read_checkpoint_tracker_iteration(root) != rollout_id for root in roots):
         raise RuntimeError(f"Checkpoint {rollout_id} is incomplete. Skipping checkpoint pruning.")
@@ -98,7 +103,9 @@ def finalize_checkpoint(args, rollout_id: int, max_keep: int) -> None:
     # Durably publish payloads before the completion marker, and the marker
     # before deleting the previous recovery point (e.g. Modal Volume commits).
     atomic_write_text(roots[0] / PPO_CHECKPOINT_TRACKER, f"{rollout_id}\n")
-    _commit_storage(args)
+    commit_time += _commit_storage(args)
+    if commit_time:
+        log_rollout_perf(args, rollout_id, volume_commit_time=commit_time)
     complete = sorted(
         int(path.name[5:])
         for path in roots[0].glob("iter_*")

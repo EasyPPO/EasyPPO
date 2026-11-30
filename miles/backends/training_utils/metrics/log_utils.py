@@ -424,18 +424,38 @@ def log_critic_explained_variance(rollout_id: int, args: Namespace, rollout_data
         args.qkv_format,
         rollout_data.get("max_seq_lens", None),
     )
-    local_stats = compute_explained_variance_stats(rollout_data["returns"], rollout_data["values"], local_loss_masks)
+    mask = torch.cat(local_loss_masks).bool()
+    selected = {key: torch.cat(rollout_data[key])[mask].double() for key in ("values", "returns", "advantages")}
+    residual = selected["returns"] - selected["values"]
+    # One small CPU transfer per rank, including extrema for the entire DP/CP batch.
+    local = [residual.sum(), residual.square().sum()]
+    for x in selected.values():
+        local.extend((x.sum(), x.square().sum()))
+        local.extend(torch.aminmax(x) if x.numel() else (x.new_tensor(float("inf")), x.new_tensor(-float("inf"))))
 
     pg = parallel_state.effective_dp_cp
-    gathered_stats = MultiPGUtil.gather_object(obj=local_stats, groups_inner_to_outer=pg.gloo_groups_inner_to_outer)
+    gathered = MultiPGUtil.gather_object(
+        obj=[residual.numel(), *torch.stack(local).tolist()], groups_inner_to_outer=pg.gloo_groups_inner_to_outer
+    )
     if pg.rank != 0:
         return
 
-    explained_variance = explained_variance_from_stats([sum(column) for column in zip(*gathered_stats, strict=True)])
+    count, diff_sum, diff_square_sum, *columns = zip(*gathered, strict=True)
+    n = sum(count)
+    metrics = {}
+    for i, key in enumerate(selected):
+        sums, squares, lows, highs = columns[4 * i : 4 * i + 4]
+        if n:
+            variance = max(0.0, sum(squares) / n - (sum(sums) / n) ** 2)
+            metrics.update({f"critic/{key}_std": variance ** 0.5, f"critic/{key}_min": min(lows),
+                            f"critic/{key}_max": max(highs)})
+        if key == "returns":
+            explained_variance = explained_variance_from_stats([n, sum(sums), sum(squares), sum(diff_sum), sum(diff_square_sum)])
+            metrics["critic/explained_variance"] = explained_variance
     step = compute_rollout_step(args, rollout_id)
     logger.info(f"critic {rollout_id}: explained_variance={explained_variance:.6f}")
     log_dict, step_key = namespace_metrics(
-        {"critic/explained_variance": explained_variance},
+        metrics,
         trainer_model_id=args.trainer_model_id,
         step_name="rollout/step",
         step=step,
@@ -605,23 +625,25 @@ def log_train_step(
     Returns:
         The formatted log_dict (for CI tests or other uses).
     """
-    accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+    stride = getattr(args, "critic_num_steps_per_rollout", None) if role == "critic" else None
+    accumulated_step_id = rollout_id * (stride or num_steps_per_rollout) + step_id
+    group = "critic_train" if role == "critic" else "train"
     role_tag = "" if role == "actor" else f"{role}-"
 
     log_dict_out = {
-        f"train/{role_tag}{key}": val.mean().item() if isinstance(val, torch.Tensor) else val
+        f"{group}/{key}": val.mean().item() if isinstance(val, torch.Tensor) else val
         for key, val in loss_dict.items()
     }
-    log_dict_out[f"train/{role_tag}grad_norm"] = float(grad_norm)
+    log_dict_out[f"{group}/grad_norm"] = float(grad_norm)
 
     if extra_metrics:
         for key, val in extra_metrics.items():
-            log_dict_out[f"train/{role_tag}{key}"] = val
+            log_dict_out[f"{group}/{key}"] = val
 
     log_dict_out, step_key = namespace_metrics(
         log_dict_out,
         trainer_model_id=args.trainer_model_id,
-        step_name="train/step",
+        step_name=f"{group}/step",
         step=accumulated_step_id,
     )
 

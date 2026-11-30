@@ -22,7 +22,7 @@ _TEMPORARY_PREFIX = ".tmp-"
 def save_simple_checkpoint(directory: Path, data: Any) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / _STATE_FILENAME
-    atomic_torch_save(path=path, obj=data)
+    atomic_torch_save(path=path, obj=data, pickle_protocol=5)
     logger.info(f"Saved checkpoint to {path}")
 
 
@@ -56,9 +56,11 @@ def atomic_save_folder(target: Path) -> Iterator[Path]:
         shutil.rmtree(replaced)
 
 
-def publish_staged_checkpoint(staging: tempfile.TemporaryDirectory, target: Path, component: str, state: Any) -> None:
+def publish_staged_checkpoint(staging: tempfile.TemporaryDirectory, target: Path, component: str, state: Any) -> float:
     started = time.monotonic()
     with staging, volume_access(target), atomic_save_folder(target) as directory:
         shutil.copytree(staging.name, directory, dirs_exist_ok=True)
         save_simple_checkpoint(directory / component, state)
-    logger.info("Published rollout checkpoint %s in %.2fs", target, time.monotonic() - started)
+    elapsed = time.monotonic() - started
+    logger.info("Published rollout checkpoint %s in %.2fs", target, elapsed)
+    return elapsed

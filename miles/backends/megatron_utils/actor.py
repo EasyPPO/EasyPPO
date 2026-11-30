@@ -71,7 +71,7 @@ from miles.utils.test_utils.fault_injector.controller import fault_hook_controll
 from miles.utils.test_utils.fault_injector.models import FaultHookOwner
 from miles.utils.timer import Timer, inverse_timer, timer
 from miles.utils.tracking_utils.structured_log import with_logs
-from miles.utils.tracking_utils.tracking import init_tracking
+from miles.utils.tracking_utils.tracking import init_tracking, log_rollout_perf
 from miles.utils.types import RolloutBatch
 from miles.utils.workers.naming import compute_cell_id
 from miles.utils.workers.rpc.common.wire_types import Pickled
@@ -170,6 +170,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if self._is_first_replica_megatron_main_rank:
             init_tracking(args, primary=False)
+            if role == "critic":
+                Timer().event_sinks.append(self._log_critic_timer)
 
         dashboard_hooks.register_train_actor(args)
 
@@ -624,6 +626,8 @@ class MegatronTrainRayActor(TrainRayActor):
     ) -> TrainStepOutput:
         self._heartbeat.bump()
         self._last_rollout_id = rollout_id
+        if self.role == "critic" and self._is_first_replica_megatron_main_rank:
+            torch.cuda.reset_peak_memory_stats()
         if self.args.offload_train and self._asleep:
             self.wake_up()
 
@@ -657,21 +661,37 @@ class MegatronTrainRayActor(TrainRayActor):
             self._publish_model_companion_info(rollout_id=rollout_id, attempt=attempt, result=result)
             return result
 
+    def _log_critic_timer(self, name, start, end):
+        metric = {
+            "critic_get_values": "critic_get_values_time",
+            "critic_update": "critic_train_time",
+            "critic_train": "critic_step_time",
+            "save_model": "critic_save_model_time",
+            "sleep": "critic_offload_time",
+            "wake_up": "critic_onload_time",
+        }.get(name)
+        if metric and self._last_rollout_id is not None:
+            values = {metric: end - start}
+            if name == "critic_train":
+                values["critic_gpu_mem_peak_gb"] = torch.cuda.max_memory_allocated() / 1e9
+            log_rollout_perf(self.args, self._last_rollout_id, **values)
+
     @with_logs
     def _train_critic(self, rollout_id: int, rollout_data: RolloutBatch) -> TrainStepOutput:
         # Read the complete batch's fixed pre-update values before any optimizer
         # step, including when its critic schedule already contains mini-batches.
         data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
-        rollout_data.update(
-            forward_only(
-                get_values,
-                self.args,
-                self.model,
-                data_iterator,
-                num_microbatches,
-                rollout_id=rollout_id,
+        with timer("critic_get_values"):
+            rollout_data.update(
+                forward_only(
+                    get_values,
+                    self.args,
+                    self.model,
+                    data_iterator,
+                    num_microbatches,
+                    rollout_id=rollout_id,
+                )
             )
-        )
 
         compute_advantages_and_returns(self.args, rollout_data)
         if getattr(self.args, "log_critic_explained_variance", False):
@@ -687,17 +707,18 @@ class MegatronTrainRayActor(TrainRayActor):
             )
 
         self.args.loss_type = "value_loss"
-        train_step_outcome: TrainStepOutcome = train(
-            rollout_id,
-            self.model,
-            self.optimizer,
-            self.opt_param_scheduler,
-            data_iterator,
-            num_microbatches,
-            num_rollouts,
-            witness_info=None,
-            attempt=0,
-        )
+        with timer("critic_update"):
+            train_step_outcome: TrainStepOutcome = train(
+                rollout_id,
+                self.model,
+                self.optimizer,
+                self.opt_param_scheduler,
+                data_iterator,
+                num_microbatches,
+                num_rollouts,
+                witness_info=None,
+                attempt=0,
+            )
 
         self._heartbeat.bump()
         values = None

@@ -343,6 +343,7 @@ def forward_only(
             args.data_pad_size_multiplier,
             args.qkv_format,
             allgather_cp=args.allgather_cp,
+            detach_critic_memory=False,
         )
         unconcat_tokens = batch["unconcat_tokens"]
         tokens = batch["tokens"]
@@ -491,6 +492,7 @@ def run_forward_backward_pass(
             args.data_pad_size_multiplier,
             args.qkv_format,
             allgather_cp=args.allgather_cp,
+            detach_critic_memory=not forward_only,
         )
 
         if "adapter_token_counts" in batch:

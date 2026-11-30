@@ -176,6 +176,7 @@ def get_batch(
     qkv_format: str = "thd",
     get_position_ids: bool = False,
     allgather_cp: bool = False,
+    detach_critic_memory: bool = True,
 ) -> dict[str, torch.Tensor | list[torch.Tensor] | None]:
     """
     Generate a CP-ready micro-batch with packed sequence parameters.
@@ -207,8 +208,8 @@ def get_batch(
     # fetch it here so callers don't have to know. None for non-multi-LoRA runs.
     if "adapter_slots" not in keys:
         keys = [*keys, "adapter_slots"]
-    if "critic_segment_lengths" in data_iterator.rollout_data and "critic_segment_lengths" not in keys:
-        # Native critic memory boundaries must reach both value-only and training forwards.
+    if detach_critic_memory and "critic_segment_lengths" in data_iterator.rollout_data and "critic_segment_lengths" not in keys:
+        # Detaching changes only backward. Value inference uses native packed episode kernels.
         keys = [*keys, "critic_segment_lengths"]
     batch = data_iterator.get_next(keys)
 

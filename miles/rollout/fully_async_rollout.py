@@ -296,14 +296,13 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         save_simple_checkpoint(directory=directory, data=self._checkpoint_state())
 
     def snapshot_for_background_save(self):
-        state = self._checkpoint_state()
-        return _FullyAsyncRolloutState(copy.deepcopy(state.retry_buffer), state.running, copy.deepcopy(state.output))
+        return self._checkpoint_state(background=True)
 
-    def _checkpoint_state(self):
+    def _checkpoint_state(self, *, background=False):
         return _FullyAsyncRolloutState(
-            retry_buffer=list(self._retry_buffer),
+            retry_buffer=copy.deepcopy(list(self._retry_buffer)) if background else list(self._retry_buffer),
             running=[_copy_and_reset_for_retry(x.prompt_group) for x in self._running_tasks],
-            output=self._output.state_dict(),
+            output=self._output.snapshot_for_background_save() if background else self._output.state_dict(),
         )
 
     def load(self, directory: Path) -> None:

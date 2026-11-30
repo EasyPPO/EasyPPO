@@ -44,7 +44,20 @@ def memory_segments(packed_seq_params, total_tokens: int) -> tuple[MemorySegment
         if end <= start:
             raise ValueError("Detached critic padding sequence must be nonempty")
         segments.append(MemorySegment(start, end, start))
-    return tuple(segments)
+    return tuple(segments) if any(len(own) > 1 for own in lengths) else None
+
+
+class _DetachedPrefix(torch.autograd.Function):
+    """Borrow the complete KV slice in forward and send gradients only to its suffix."""
+
+    @staticmethod
+    def forward(ctx, history, suffix):
+        ctx.length = suffix.shape[0]
+        return history
+
+    @staticmethod
+    def backward(ctx, grad):
+        return None, grad[-ctx.length :]
 
 
 def detached_attention(
@@ -65,8 +78,8 @@ def detached_attention(
         start, end, episode_start = segment.start, segment.end, segment.episode_start
         own_key, own_value = key[start:end], value[start:end]
         if start > episode_start:
-            own_key = torch.cat((key[episode_start:start].detach(), own_key), dim=0)
-            own_value = torch.cat((value[episode_start:start].detach(), own_value), dim=0)
+            own_key = _DetachedPrefix.apply(key[episode_start:end].detach(), own_key)
+            own_value = _DetachedPrefix.apply(value[episode_start:end].detach(), own_value)
         outputs.append(attend(query[start:end], own_key, own_value))
     return torch.cat(outputs, dim=0)
 
@@ -74,12 +87,9 @@ def detached_attention(
 def detached_stateful_segments(segments: tuple[MemorySegment, ...], step: Callable) -> torch.Tensor:
     """Run an existing conv/recurrent kernel and detach its state at each boundary."""
     outputs, state = [], None
-    episode_start = None
-    for segment in segments:
-        if segment.episode_start != episode_start:
-            state = None
-            episode_start = segment.episode_start
-        output, state = step(segment.start, segment.end, state)
+    for i, segment in enumerate(segments):
+        carry = i + 1 < len(segments) and segments[i + 1].episode_start == segment.episode_start
+        output, state = step(segment.start, segment.end, state, carry)
         outputs.append(output)
-        state = tuple(tensor.detach() for tensor in state)
+        state = tuple(tensor.detach() for tensor in state) if carry else None
     return torch.cat(outputs, dim=1)

@@ -51,7 +51,7 @@ from miles.utils.logging_utils import configure_logger
 from miles.utils.metric_checker import MetricChecker
 from miles.utils.simple_checkpointer import atomic_save_folder, publish_staged_checkpoint
 from miles.utils.timer import timer
-from miles.utils.tracking_utils.tracking import finish_tracking, init_tracking
+from miles.utils.tracking_utils.tracking import finish_tracking, init_tracking, log_rollout_perf
 from miles.utils.volume_io import async_volume_access
 from miles.utils.weight_version import assert_samples_weight_version_sane, assert_weight_version_is_published
 from miles.utils.workers.rpc.common.metadata import DedicatedRpcLoopWorker
@@ -437,7 +437,8 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     async def finish_rollout_save(self) -> None:
         if self._checkpoint_writer is not None:
-            await asyncio.shield(self._checkpoint_writer)
+            publish_time = await asyncio.shield(self._checkpoint_writer)
+            log_rollout_perf(self.args, self._checkpoint_rollout_id, rollout_publish_time=publish_time)
             self._checkpoint_writer = None
 
     async def save(
@@ -455,24 +456,32 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                 if self.use_legacy_rollout_v1
                 else getattr(self.generate_rollout, "snapshot_for_background_save", None)
             )
+            started = time.monotonic()
             if not background or snapshot is None:
                 with atomic_save_folder(target) as directory:
                     self._save_components(directory, save_generator=True)
+                log_rollout_perf(self.args, rollout_id, rollout_sync_save_time=time.monotonic() - started)
                 return
 
             # Freeze all components on the rollout loop before yielding to producers.
-            started = time.monotonic()
             staging = tempfile.TemporaryDirectory(prefix="miles-rollout-")
             try:
                 state = snapshot()
+                frozen = time.monotonic()
                 self._save_components(Path(staging.name), save_generator=False)
+                self._checkpoint_rollout_id = rollout_id
                 self._checkpoint_writer = asyncio.get_running_loop().run_in_executor(
                     None, publish_staged_checkpoint, staging, target, _GENERATE_ROLLOUT_DIRNAME, state
                 )
             except BaseException:
                 staging.cleanup()
                 raise
-            logger.info("Captured rollout checkpoint %s in %.2fs", target, time.monotonic() - started)
+            captured = time.monotonic()
+            log_rollout_perf(
+                self.args, rollout_id, rollout_freeze_time=frozen - started,
+                rollout_stage_time=captured - frozen, rollout_capture_time=captured - started,
+            )
+            logger.info("Captured rollout checkpoint %s in %.2fs", target, captured - started)
 
     def _save_components(self, directory: Path, *, save_generator: bool) -> None:
         self.data_source.save(directory / _DATA_SOURCE_DIRNAME)

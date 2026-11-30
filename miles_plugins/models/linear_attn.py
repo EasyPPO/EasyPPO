@@ -196,9 +196,10 @@ def causal_short_conv(x, weight, activation, backend, cu_seqlens=None, cp_contex
         "cu_seqlens": cu_seqlens,
         "cp_context": cp_context,
     }
-    if tokens * x.shape[-1] <= INT32_ELEMENTS:
+    max_elems = _CHUNK_ELEMENTS // max(1, x.element_size())
+    if tokens * x.shape[-1] <= max_elems:
         return causal_conv1d(x=x, weight=weight, **kwargs)[0]
-    width = max(_CHANNEL_ALIGN, _CHUNK_ELEMENTS // tokens // _CHANNEL_ALIGN * _CHANNEL_ALIGN)
+    width = max(_CHANNEL_ALIGN, max_elems // tokens // _CHANNEL_ALIGN * _CHANNEL_ALIGN)
     chunks = [
         _ContiguousGrad.apply(causal_conv1d(x=chunk.contiguous(), weight=chunk_weight, **kwargs)[0])
         for chunk, chunk_weight in zip(x.split(width, dim=-1), weight.split(width), strict=True)
@@ -446,19 +447,19 @@ class GatedDeltaNet(LinearAttention):
 
         # Detached memory needs Triton's state-carrying training convolution, independently of
         # the ordinary forward's auto-selected backend. Decode updates state in place.
-        def step(start, end, state):
+        def step(start, end, state, carry):
             conv_state, recurrent_state = (None, None) if state is None else state
             mixed, conv_state = causal_conv1d(
                 x=qkv[:, start:end].contiguous(),
                 weight=self.conv1d.weight[:, 0],
                 bias=self.conv1d.bias,
                 initial_state=conv_state,
-                output_final_state=True,
+                output_final_state=carry,
                 activation=self.conv1d.activation,
                 backend="triton",
             )
             q, k, v = self.split_qkv(mixed)
-            output, recurrent_state = gdn_recurrence(
+            result = gdn_recurrence(
                 q,
                 k,
                 v,
@@ -470,9 +471,12 @@ class GatedDeltaNet(LinearAttention):
                 cu_seqlens=None,
                 cp_context=None,
                 initial_state=recurrent_state,
-                output_final_state=True,
+                output_final_state=carry,
             )
-            return output, (conv_state, recurrent_state)
+            if carry:
+                output, recurrent_state = result
+                return output, (conv_state, recurrent_state)
+            return result, None
 
         return detached_stateful_segments(segments, step)
 
