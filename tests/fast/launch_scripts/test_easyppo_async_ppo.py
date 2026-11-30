@@ -354,6 +354,10 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     invocation, = backend.training
     args = shlex.split(invocation["train_args"])
     assert invocation["train_script"] == "train_async.py"
+    assert "--observe-training-entropy" in args and args[args.index("--entropy-coef") + 1] == "0"
+    for parameter, default in (("temperature", "1.0"), ("top-p", "1.0"), ("top-k", "-1")):
+        assert args[args.index(f"--rollout-{parameter}") + 1] == default
+        assert f"--eval-{parameter}" not in args
     assert args.count("--use-distributed-post") == 1
     assert args[args.index("--max-keep") + 1] == "2"
     assert args[args.index("--checkpoint-commit-hook") + 1] == "modal_launchers.runtime.commit_volume"
@@ -361,7 +365,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     assert "--colocate" not in args and "--offload-rollout" not in args
     assert "--keep-old-actor" not in args and "--use-rollout-logprobs" in args
     assert "--filter-truncated-in-actor-loss" not in args and "--skip-eval-before-train" not in args
-    expected = {"--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 122880, "--critic-max-tokens-per-gpu": 245760,
+    expected = {"--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 122880, "--critic-max-tokens-per-gpu": 204800,
                 "--global-batch-size": 384, "--rollout-batch-size": 32, "--n-samples-per-prompt": 12,
                 "--async-max-concurrent-samples": 1000, "--async-data-buffer-capacity-factor": 4, "--max-weight-staleness": 4,
                 "--terminal-train-workers-per-node": 32, "--terminal-eval-workers-per-node": 4,
@@ -385,6 +389,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
                         "--terminal-environment": "modal", "--terminal-agent-protocol": "terminus-2",
                         "--terminal-compact-threshold": "16384", "--terminal-max-total-tokens": "102400",
                         "--terminal-max-context-tokens": "32768", "--rollout-max-context-len": "32768",
+                        "--terminal-summary-tokens": "6144", "--n-samples-per-eval-prompt": "5",
                         "--terminal-max-new-tokens": "8192", "--eval-max-response-len": "8192",
                         "--rollout-max-response-len": "8192"}.items():
         assert args[args.index(flag) + 1] == value

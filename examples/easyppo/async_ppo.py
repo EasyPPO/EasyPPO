@@ -120,9 +120,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     sglang_server_concurrency: int = DEFAULT_SGLANG_SERVER_CONCURRENCY
     eval_interval: int = 10
     eval_samples_per_prompt: int = 5
-    eval_temperature: float = 1.0
-    eval_top_p: float = 1.0
-    eval_top_k: int = -1
+    eval_temperature: float | None = 1.0
+    eval_top_p: float | None = 1.0
+    eval_top_k: int | None = -1
     eval_max_tasks: int = 0
     eval_subset_seed: int = 42
     save_interval: int = 10
@@ -437,12 +437,9 @@ def _rollout_args(args: ScriptArgs) -> list[str]:
         "--no-save-on-epoch",
         "--n-samples-per-eval-prompt",
         str(args.eval_samples_per_prompt),
-        "--eval-temperature",
-        str(args.eval_temperature),
-        "--eval-top-p",
-        str(args.eval_top_p),
-        "--eval-top-k",
-        str(args.eval_top_k),
+        *(["--eval-temperature", str(args.eval_temperature)] if args.eval_temperature is not None else []),
+        *(["--eval-top-p", str(args.eval_top_p)] if args.eval_top_p is not None else []),
+        *(["--eval-top-k", str(args.eval_top_k)] if args.eval_top_k is not None else []),
         "--eval-max-response-len",
         str(args.max_new_tokens),
     ]

@@ -35,13 +35,15 @@ class ScriptArgs(async_ppo.ScriptArgs):
     critic_return_std_floor: float | None = None
     num_rollout: int = 150
     eval_interval: int = 10
-    eval_temperature: float = 0.7
-    eval_top_p: float = 0.95
+    eval_temperature: float | None = None
+    eval_top_p: float | None = None
+    eval_top_k: int | None = None
     save_interval: int = 5
     max_keep: int = 3
     actor_lr_warmup_iters: int = 1
     use_rollout_logprobs: bool = True
     compact_threshold: int = 16384
+    summary_tokens: int = 6144
     max_tokens_per_gpu: int = 120 * 1024
     critic_max_tokens_per_gpu: int = 200 * 1024
     score_centering_candidates: int = 32
@@ -184,6 +186,7 @@ def main(default_mode=None):
             "--terminal-train-workers-per-node", "32",
             "--terminal-eval-workers-per-node", "4",
             "--terminal-archive-trials",
+            "--observe-training-entropy",
             "--eval-max-concurrent-trials-per-gpu", str(args.eval_trials_per_gpu),
             *(("--eval-sglang-max-running-requests", str(args.eval_trials_per_gpu)) if args.eval_num_gpus else ()),
             *(("--use-distributed-post",) if opts.use_distributed_post else ()),
