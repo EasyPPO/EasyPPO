@@ -203,7 +203,7 @@ def main(default_mode=None):
             "--async-data-buffer-capacity-factor",
             "4",
             "--max-weight-staleness",
-            "4",
+            "2",
             "--sglang-max-running-requests",
             "512",
             "--sglang-attention-backend",
