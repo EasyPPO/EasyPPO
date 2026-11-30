@@ -32,6 +32,7 @@ class ScriptArgs(async_ppo.ScriptArgs):
     terminal_agent_protocol: str = "terminus-2"
     rollout_batch_size: int = 32
     samples_per_prompt: int = 12
+    critic_steps_per_rollout: int = 8
     critic_return_std_floor: float | None = None
     num_rollout: int = 150
     eval_interval: int = 10

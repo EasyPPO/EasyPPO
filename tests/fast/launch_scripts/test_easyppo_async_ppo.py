@@ -384,7 +384,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     assert "--fully-async" in args and "--ppo-prompt-mean" not in args
     assert float(args[args.index("--critic-return-std-floor") + 1]) == pytest.approx(0.5 / math.sqrt(12))
     assert "--recompute-loss-function" not in args
-    for flag, value in {"--critic-context-mode": mode, "--critic-num-steps-per-rollout": "4",
+    for flag, value in {"--critic-context-mode": mode, "--critic-num-steps-per-rollout": "8",
                         "--sglang-attention-backend": flash, "--linear-attention-backend": "fla",
                         "--terminal-environment": "modal", "--terminal-agent-protocol": "terminus-2",
                         "--terminal-compact-threshold": "16384", "--terminal-max-total-tokens": "102400",
