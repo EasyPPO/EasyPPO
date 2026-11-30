@@ -12,6 +12,7 @@ from typing import Any
 import yaml
 from sglang_router.launch_router import RouterArgs
 
+from agentic_critic.miles_samples import memory_critic_dp_size
 from miles.backends.megatron_utils.megatron_config import (
     ACTOR_ROLE,
     CRITIC_ROLE,
@@ -4482,11 +4483,7 @@ def _validate_memory_critic_batching(args) -> None:
         raise ValueError("Memory critic requires positive rollout prompt and response counts")
     if args.rollout_batch_size % critic_steps:
         raise ValueError("Memory critic prompt group count must be divisible by critic mini-batch steps")
-    trainer_gpus = args.actor_num_nodes * args.actor_num_gpus_per_node
-    tp_size = args.tensor_model_parallel_size
-    if trainer_gpus <= 0 or tp_size <= 0 or trainer_gpus % tp_size:
-        raise ValueError("Memory critic trainer GPUs must form complete tensor-parallel groups")
-    dp_size = trainer_gpus // tp_size
+    dp_size = memory_critic_dp_size(args)
     episodes_per_step = args.rollout_batch_size * args.n_samples_per_prompt // critic_steps
     # Whole prompt groups share a global critic optimizer step; their responses
     # may be split across DP ranks by the existing episode placement planner.

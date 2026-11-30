@@ -10,6 +10,14 @@ from agentic_critic.critic_input import Segment
 MODES = ("shared", "full")
 
 
+def memory_critic_dp_size(args) -> int:
+    trainer_gpus = args.actor_num_nodes * args.actor_num_gpus_per_node
+    tp_size = args.tensor_model_parallel_size
+    if trainer_gpus <= 0 or tp_size <= 0 or trainer_gpus % tp_size:
+        raise ValueError("Memory critic trainer GPUs must form complete tensor-parallel groups")
+    return trainer_gpus // tp_size
+
+
 def critic_packing_budget(args) -> int | None:
     limit = getattr(args, "critic_max_tokens_per_gpu", None)
     return args.max_tokens_per_gpu if limit is None else limit

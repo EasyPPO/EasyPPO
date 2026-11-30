@@ -652,6 +652,43 @@ class TestCheckpointQueueOrder:
         assert caplog.text.count("not checkpointed") == 2
 
 
+async def test_filtered_batch_below_dp_minimum_is_skipped_as_a_unit(monkeypatch):
+    buffer = _make_buffer(critic_context_mode="full_detach", critic_max_tokens_per_gpu=8,
+                          allow_partial_train_step=True, actor_num_nodes=1, actor_num_gpus_per_node=2,
+                          tensor_model_parallel_size=1, max_weight_staleness=2).buffer
+    monkeypatch.setattr(fully_async_data_buffer.tracking, "log", lambda *a, **kw: None)
+    groups = [_make_finished_group(i, weight_version=version) for i, version in enumerate([2, 5, 5, 5])]
+    groups[1][0].metadata["terminal_infra_failure_type"] = "ImageBuildError"
+    groups[1][0].status = Sample.Status.ABORTED
+    for group in groups:
+        for row in group:
+            row.critic_segments = [{"tokens": [1]}]
+        await _put(buffer, group)
+    entries = await asyncio.wait_for(buffer.get(num_groups=2, current_version=5), timeout=1)
+    assert [entry.group for entry in entries] == groups[2:]
+
+
+@pytest.mark.parametrize("restored", [False, True])
+async def test_short_batch_keeps_next_prompt_intact(monkeypatch, restored):
+    options = dict(critic_context_mode="full_detach", critic_max_tokens_per_gpu=8, allow_partial_train_step=True,
+                   actor_num_nodes=1, actor_num_gpus_per_node=1, tensor_model_parallel_size=1)
+    buffer = _make_buffer(**options).buffer
+    monkeypatch.setattr(fully_async_data_buffer.tracking, "log", lambda *a, **kw: None)
+    groups = [_make_finished_group(i) for i in range(3)]
+    for group, lengths in zip(groups, [(9, 9), (8, 9), (8, 8)], strict=True):
+        for row, length in zip(group, lengths, strict=True):
+            row.critic_segments = [{"tokens": range(length)}]
+        await _put(buffer, group)
+    if restored:
+        state = buffer.state_dict()
+        buffer = _make_buffer(**options).buffer
+        buffer.load_state_dict(state)
+    short = await asyncio.wait_for(buffer.get(num_groups=2), timeout=1)
+    assert [entry.group for entry in short] == [[groups[1][0]]]
+    following = await asyncio.wait_for(buffer.get(num_groups=1), timeout=1)
+    assert following[0].group == groups[2]
+
+
 @pytest.mark.parametrize("restored", [False, True])
 @pytest.mark.parametrize("mode", ["full_detach", "actor-summary"])
 async def test_history_limit_drops_one_whole_draw_and_refills(monkeypatch, restored, caplog, mode):

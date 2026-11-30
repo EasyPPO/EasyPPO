@@ -509,9 +509,13 @@ def get_critic_train_schedule(
         if precomputed is None:
             raise ValueError("Memory critic requires a rollout-computed prompt-group schedule")
         data_iterator, num_microbatches = precomputed
-        if len(num_microbatches) != args.critic_num_steps_per_rollout:
+        step_rollouts = get_num_rollouts(args, rollout_data, len(num_microbatches))
+        expected_steps = args.critic_num_steps_per_rollout
+        if getattr(args, "allow_partial_train_step", False) and sum(step_rollouts) < args.global_batch_size:
+            expected_steps = min(expected_steps, sum(step_rollouts) // get_parallel_state().effective_dp.size)
+        if len(num_microbatches) != expected_steps:
             raise ValueError("Critic precomputed schedule does not match --critic-num-steps-per-rollout")
-        return data_iterator, num_microbatches, get_num_rollouts(args, rollout_data, len(num_microbatches))
+        return data_iterator, num_microbatches, step_rollouts
 
     parallel_state = get_parallel_state()
     dp = parallel_state.effective_dp

@@ -188,6 +188,7 @@ def main(default_mode=None):
             "--terminal-eval-workers-per-node", "4",
             "--terminal-archive-trials",
             "--observe-training-entropy",
+            "--allow-partial-train-step",
             "--eval-max-concurrent-trials-per-gpu", str(args.eval_trials_per_gpu),
             *(("--eval-sglang-max-running-requests", str(args.eval_trials_per_gpu)) if args.eval_num_gpus else ()),
             *(("--use-distributed-post",) if opts.use_distributed_post else ()),

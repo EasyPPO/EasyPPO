@@ -354,6 +354,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     invocation, = backend.training
     args = shlex.split(invocation["train_args"])
     assert invocation["train_script"] == "train_async.py"
+    assert "--allow-partial-train-step" in args
     assert "--observe-training-entropy" in args and args[args.index("--entropy-coef") + 1] == "0"
     for parameter, default in (("temperature", "1.0"), ("top-p", "1.0"), ("top-k", "-1")):
         assert args[args.index(f"--rollout-{parameter}") + 1] == default

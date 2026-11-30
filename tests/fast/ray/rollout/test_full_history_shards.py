@@ -212,7 +212,7 @@ def test_token_budget_and_dp_alignment(rank_episode_lengths, expected_counts):
         partitions.append(partition)
         shards.append({"tokens": tokens})
 
-    conversion._pack_shard_steps(shards, partitions, episode_rows, batch_size=4, budget=10)
+    conversion._pack_shard_steps(shards, partitions, episode_rows, step_counts=[[2, 2]], budget=10)
     for shard in shards:
         assert shard["num_microbatches"] == expected_counts
         assert shard["num_rollouts"] == [4]

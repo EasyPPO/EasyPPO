@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
-from agentic_critic.miles_samples import critic_packing_budget, full_history_draw_length
+from agentic_critic.miles_samples import critic_packing_budget, full_history_draw_length, memory_critic_dp_size
 from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
 from miles.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, iter_samples
 from miles.rollout.filter_hub.common_filters import (
@@ -88,7 +88,7 @@ class DataBufferConstructorInput:
 class DataBufferInput:
     prompt_group: list[Sample]  # resubmittable, for recycling
     group: Group  # finished samples
-    partial: bool = False  # surviving draws after filtering or splitting a group
+    partial: bool = False  # filtered groups can have zero surviving draws
 
 
 MULTI_POLICY_CHECKPOINT_UNSUPPORTED = "multi-policy rollout state is not checkpointed"
@@ -168,6 +168,10 @@ class DefaultDataBuffer(DataBuffer):
 
         self._buffer: list[DataBufferInput] = []
         assert args.async_data_buffer_capacity_factor > 0
+        self._allow_short_batch = getattr(args, "allow_partial_train_step", False) and getattr(
+            args, "critic_context_mode", None
+        ) in ("full_detach", "actor-summary")
+        self._minimum_draws = memory_critic_dp_size(args) if self._allow_short_batch else 1
         self._capacity = int(args.async_data_buffer_capacity_factor * args.rollout_batch_size)
         assert self._capacity >= args.rollout_batch_size, (
             f"buffer capacity {self._capacity} is below the rollout batch of {args.rollout_batch_size} groups that "
@@ -196,7 +200,10 @@ class DefaultDataBuffer(DataBuffer):
 
     async def put(self, input: DataBufferInput) -> None:
         if not self._keep_fitting_critic_draws(input) or not self._preput_filter(input):
-            return
+            if not self._allow_short_batch:
+                return
+            # A rejected prompt still occupies its place in this rollout.
+            input = DataBufferInput([], [], partial=True)
 
         async with self._cond:
             while self._batch_ready(self._capacity):
@@ -306,7 +313,7 @@ class DefaultDataBuffer(DataBuffer):
     def _batch_ready(self, num_groups: int) -> bool:
         if len(self._buffer) < num_groups:
             return False
-        if not any(entry.partial for entry in self._buffer[:num_groups]):
+        if self._allow_short_batch or not any(entry.partial for entry in self._buffer[:num_groups]):
             return True
         return sum(len(entry.group) for entry in self._buffer) >= num_groups * self._args.n_samples_per_prompt
 
@@ -319,7 +326,22 @@ class DefaultDataBuffer(DataBuffer):
                 # filters at retrieving sample: staleness filter
                 self._drop_stale(current_version)
                 if self._batch_ready(num_groups):
-                    break
+                    if not self._allow_short_batch:
+                        break
+                    draws = sum(len(entry.group) for entry in self._buffer[:num_groups])
+                    if draws >= self._minimum_draws:
+                        break
+                    logger.warning(
+                        "Skipping filtered rollout batch with %d draws for %d DP ranks", draws, self._minimum_draws
+                    )
+                    SampleOwnershipRecorder.log_dropped_samples(
+                        args=self._args,
+                        samples=[prompt for entry in self._buffer[:num_groups] for prompt in entry.prompt_group],
+                        reason="insufficient_draws_for_dp",
+                    )
+                    del self._buffer[:num_groups]
+                    self._cond.notify_all()
+                    continue
                 if (remaining := deadline - time.monotonic()) <= 0:
                     logger.warning(f"No completed rollout groups for {NO_PROGRESS_WARN_SECS}s")
                     deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
@@ -330,7 +352,7 @@ class DefaultDataBuffer(DataBuffer):
                     pass
 
             count = num_groups
-            if any(entry.partial for entry in self._buffer[:count]):
+            if not self._allow_short_batch and any(entry.partial for entry in self._buffer[:count]):
                 remaining = num_groups * self._args.n_samples_per_prompt
                 for count, entry in enumerate(self._buffer, 1):
                     if remaining <= len(entry.group):
@@ -344,7 +366,7 @@ class DefaultDataBuffer(DataBuffer):
                             )
                         break
                     remaining -= len(entry.group)
-            entries = self._buffer[:count]
+            entries = [entry for entry in self._buffer[:count] if entry.group]
             del self._buffer[:count]
             self._cond.notify_all()  # wake producers blocked on a full buffer
             for entry in entries:
@@ -357,16 +379,20 @@ class DefaultDataBuffer(DataBuffer):
     def _drop_stale(self, current_version: int | None) -> None:
         limit = self._args.max_weight_staleness
         kept: list[DataBufferInput] = []
+        dropped = False
         for entry in self._buffer:
             staleness = group_staleness(entry.group, current_version)
             if limit is None or staleness is None or staleness <= limit:
                 kept.append(entry)
             else:
+                dropped = True
                 logger.info(f"Filtered stale group ({staleness=} > max={limit})")
                 self._metric_stale_groups += 1
                 self._unused_handler_fn(entry.prompt_group, UnusedReason.STALE)
+                if self._allow_short_batch:
+                    kept.append(DataBufferInput([], [], partial=True))
 
-        if len(kept) != len(self._buffer):
+        if dropped:
             self._buffer = kept
             self._cond.notify_all()
 
@@ -402,7 +428,7 @@ class DefaultDataBuffer(DataBuffer):
             self._critic_overlength_drops = state.overlength_total
             self._metric_critic_overlength_drops = state.overlength_since_metrics
             state = state.entries
-        self._buffer = [entry for entry in state if self._keep_fitting_critic_draws(entry)]
+        self._buffer = [entry for entry in state if self._keep_fitting_critic_draws(entry) or self._allow_short_batch]
 
     def requeue_oversized_replay(self, samples: list[Sample]) -> bool:
         """Salvage healthy draws from a prefetched batch captured before packing on an older run."""
@@ -430,7 +456,7 @@ class DefaultDataBuffer(DataBuffer):
             return False
         for entry in entries:
             entry.partial = len(entry.group) != self._args.n_samples_per_prompt
-        self._buffer[:0] = [entry for entry in entries if entry.group]
+        self._buffer[:0] = [entry for entry in entries if entry.group or self._allow_short_batch]
         return True
 
     def get_metrics(self, trainer_model_id: str | None = None) -> dict[str, float]:

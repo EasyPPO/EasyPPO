@@ -124,9 +124,9 @@ def _executor(monkeypatch, *, mode, dp_size, balance, samples, num_groups=32, fa
     return executor
 
 
-def _critic_steps(monkeypatch, args, critic):
+def _critic_steps(monkeypatch, args, critic, dp_size=1):
     """Drain the real native iterator with the producer's optimizer-step boundaries."""
-    monkeypatch.setattr(data_utils, "get_parallel_state", lambda: SimpleNamespace(vpp_size=1))
+    monkeypatch.setattr(data_utils, "get_parallel_state", lambda: SimpleNamespace(vpp_size=1, effective_dp=SimpleNamespace(size=dp_size)))
     data = {**critic, "row_indices": list(range(len(critic["tokens"])))}
     [iterator], counts, rollouts = data_utils.get_critic_train_schedule(
         args, data, rollout_id=0, num_rollouts=critic["num_rollouts"]
@@ -342,6 +342,68 @@ async def test_all_truncated_batch_still_refuses_empty_actor_update_after_warmup
     executor.args.num_critic_only_steps = 30
     with pytest.raises(ValueError, match="removed every training sample"):
         await executor.get(30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full_detach", "actor-summary"])
+@pytest.mark.parametrize("balance", [False, True])
+async def test_filtered_terminus_batch_trains_each_survivor_once(monkeypatch, mode, balance):
+    samples, _ = _samples()
+    survivors = set(range(384)) - {5, 82, 377}
+    samples = [sample for sample in samples if sample.index in survivors]
+    for sample in samples:
+        sample.group_index = sample.index // 12
+    dp_size = 6
+    executor = _executor(
+        monkeypatch, mode=mode, dp_size=dp_size, balance=balance, samples=samples, fanout=12, critic_steps=8
+    )
+    executor.args.allow_partial_train_step = True
+    pack = await executor.get(0)
+    seen = []
+    actor_rows = Counter()
+    critic_groups = [set() for _ in range(8)]
+    for rank in range(dp_size):
+        actor, actor_result = process_rollout_data(
+            executor.args, pack.data_ref, rank, _parallel(dp_size=dp_size), witness_info=None
+        )
+        critic, critic_result = process_rollout_data(
+            executor.args, pack.for_critic().data_ref, rank, _parallel(dp_size=dp_size), witness_info=None
+        )
+        with actor_result, critic_result:
+            actor_rows.update(actor["rollout_ids"])
+            assert sorted(row for mb in actor["micro_batch_indices"] for row in mb) == list(range(len(actor["tokens"])))
+            assert actor["num_rollouts"] == [381]
+            assert sorted(critic["num_rollouts"]) == [47] * 3 + [48] * 5
+            assert set(actor["rollout_ids"]) == set(critic["rollout_ids"])
+            seen.extend(set(critic["rollout_ids"]))
+            schedule = _critic_steps(monkeypatch, executor.args, critic, dp_size)
+            assert sorted(row for step in schedule for row in step) == list(range(len(critic["tokens"])))
+            for groups, indices in zip(critic_groups, schedule, strict=True):
+                groups.update(_step_groups(critic, indices))
+    assert actor_rows == Counter(s.rollout_id for s in samples)
+    assert sorted(seen) == sorted(1000 + index for index in survivors)
+    assert all(len(groups) == 4 for groups in critic_groups)
+    assert len(set.union(*critic_groups)) == 32
+
+
+@pytest.mark.asyncio
+async def test_depleted_batch_uses_only_nonempty_critic_steps(monkeypatch):
+    samples, _ = _samples()
+    samples = [s for s in samples if s.index < 23]
+    executor = _executor(monkeypatch, mode="full_detach", dp_size=6, balance=True,
+                         samples=samples, fanout=12, critic_steps=8)
+    executor.args.allow_partial_train_step = True
+    pack = await executor.get(0)
+    seen = []
+    for rank in range(6):
+        critic, result = process_rollout_data(
+            executor.args, pack.for_critic().data_ref, rank, _parallel(dp_size=6), witness_info=None
+        )
+        with result:
+            assert critic["num_rollouts"] == [8, 8, 7]
+            assert len(_critic_steps(monkeypatch, executor.args, critic, dp_size=6)) == 3
+            seen.extend(set(critic["rollout_ids"]))
+    assert sorted(seen) == list(range(1000, 1023))
 
 
 @pytest.mark.asyncio

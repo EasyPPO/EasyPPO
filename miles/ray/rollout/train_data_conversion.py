@@ -12,6 +12,7 @@ from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRec
 from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule
 from miles.utils.flops_utils import calculate_fwd_flops
 from miles.utils.lora.utils import is_multi_lora_enabled
+from miles.utils.misc import split_evenly
 from miles.utils.object_store import ValueSpec
 from miles.utils.seqlen_balancing import (
     expand_bins_by_splitting,
@@ -499,12 +500,16 @@ def split_full_history_shards(
     num_episodes = len(critic_rows)
     if dp_size <= 0 or batch_size <= 0 or batch_size % dp_size:
         raise ValueError("full_history global batch size must be positive and divisible by the data-parallel size")
-    if not num_episodes or num_episodes % batch_size:
+    memory_critic = args.critic_context_mode in ("full_detach", "actor-summary")
+    short_batch = memory_critic and getattr(args, "allow_partial_train_step", False) and 0 < num_episodes < batch_size
+    if not short_batch and (not num_episodes or num_episodes % batch_size):
         raise ValueError("full_history requires complete logical batches of episodes; partial batches are unsupported")
     critic_steps = getattr(args, "critic_num_steps_per_rollout", None)
     critic_steps = 1 if critic_steps is None else critic_steps
-    if critic_steps <= 0 or num_episodes % (dp_size * critic_steps):
-        raise ValueError("full_history episode count must be divisible by DP size times critic mini-batch steps")
+    if short_batch:
+        critic_steps = min(critic_steps, num_episodes // dp_size)
+    if critic_steps <= 0 or (not short_batch and num_episodes % (dp_size * critic_steps)):
+        raise ValueError("full_history requires at least one episode per DP rank in each critic mini-batch")
     budget = args.max_tokens_per_gpu
     if budget is None or budget <= 0:
         raise ValueError("full_history requires a positive --max-tokens-per-gpu")
@@ -514,23 +519,24 @@ def split_full_history_shards(
 
     # The critic's episode ownership wins over independent actor length balancing:
     # all sibling values must be available locally for the existing value_slices.
-    memory_critic = args.critic_context_mode in ("full_detach", "actor-summary")
-    critic_batch_size = num_episodes // critic_steps if memory_critic else batch_size
-    episode_order = (
-        _memory_critic_episode_order(args, critic_data, critic_steps, critic_rows) if memory_critic else None
-    )
+    if memory_critic:
+        episode_steps = _memory_critic_episode_steps(args, critic_data, critic_steps, critic_rows, short_batch, dp_size)
+    else:
+        episode_steps = [list(range(i, i + batch_size)) for i in range(0, num_episodes, batch_size)]
     episode_lengths = [sum(critic_lengths[row] for row in rows) for rows in critic_rows]
-    partitions = _full_history_episode_partitions(
-        args, episode_lengths, batch_size=critic_batch_size, dp_size=dp_size, episode_order=episode_order
-    )
+    step_partitions = [_full_history_episode_partitions(args, episode_lengths, step, dp_size) for step in episode_steps]
+    partitions = [[episode for step in step_partitions for episode in step[rank]] for rank in range(dp_size)]
     actor_partitions = [[i for episode in part for i in siblings[episode]] for part in partitions]
     critic_partitions = [[i for episode in part for i in critic_rows[episode]] for part in partitions]
     shards = _package_shards(args, {**data, "total_lengths": actor_lengths}, actor_partitions)
     critic_shards = _package_shards(args, {**critic_data, "total_lengths": critic_lengths}, critic_partitions)
-    _pack_shard_steps(shards, partitions, siblings, batch_size, budget)
+    actor_counts = [[len(rank) for rank in partitions]] if short_batch else [
+        [batch_size // dp_size] * dp_size for _ in range(num_episodes // batch_size)
+    ]
+    _pack_shard_steps(shards, partitions, siblings, actor_counts, budget)
     critic_budget = getattr(args, "critic_max_tokens_per_gpu", None)
     _pack_shard_steps(
-        critic_shards, partitions, critic_rows, critic_batch_size,
+        critic_shards, partitions, critic_rows, [[len(rank) for rank in step] for step in step_partitions],
         critic_packing_budget(args),
         budget_flag="--max-tokens-per-gpu" if critic_budget is None else "--critic-max-tokens-per-gpu",
     )
@@ -558,16 +564,16 @@ def _critic_episode_rows(data, critic_data, spans) -> tuple[list[list[int]], lis
     return critic_rows, siblings
 
 
-def _pack_shard_steps(shards, partitions, episode_rows, batch_size, budget, *, budget_flag="--max-tokens-per-gpu"):
+def _pack_shard_steps(shards, partitions, episode_rows, step_counts, budget, *, budget_flag="--max-tokens-per-gpu"):
     """Pack rank-local rows, with equal forward counts across DP ranks per optimizer step."""
-    local_batch = batch_size // len(shards)
+    starts = [0] * len(shards)
     offsets = [list(accumulate((len(episode_rows[e]) for e in episodes), initial=0)) for episodes in partitions]
     for shard in shards:
         shard.update(micro_batch_indices=[], num_microbatches=[], num_rollouts=[])
 
-    for start in range(0, len(partitions[0]), local_batch):
+    for rank_counts in step_counts:
         plans = []
-        for shard, boundaries in zip(shards, offsets, strict=True):
+        for shard, boundaries, start, local_batch in zip(shards, offsets, starts, rank_counts, strict=True):
             edges = boundaries[start : start + local_batch + 1]
             first, last = edges[0], edges[-1]
             lengths = [len(tokens) for tokens in shard["tokens"][first:last]]
@@ -588,16 +594,15 @@ def _pack_shard_steps(shards, partitions, episode_rows, batch_size, budget, *, b
             expand_bins_by_splitting(bins, count, lengths)
             shard["micro_batch_indices"].extend([[first + i for i in group] for group in bins])
             shard["num_microbatches"].append(count)
-            shard["num_rollouts"].append(batch_size)
+            shard["num_rollouts"].append(sum(rank_counts))
+        starts = [start + size for start, size in zip(starts, rank_counts, strict=True)]
 
 
-def _memory_critic_episode_order(
-    args, data: dict[str, Any], critic_steps: int, episode_rows: list[list[int]]
-) -> list[int]:
-    """Keep siblings together where possible within fixed-size critic optimizer steps."""
+def _memory_critic_episode_steps(args, data, critic_steps, episode_rows, short_batch, dp_size) -> list[list[int]]:
+    """Keep prompt siblings in one critic step when every rank can receive real episodes."""
     num_episodes = len(episode_rows)
     if critic_steps == 1:
-        return list(range(num_episodes))
+        return [list(range(num_episodes))]
     group_ids = data.get("prompt_group_ids")
     if group_ids is None or len(group_ids) != len(data["tokens"]):
         raise ValueError("Memory critic mini-batches require a prompt group identity for every episode")
@@ -608,13 +613,26 @@ def _memory_critic_episode_order(
             raise ValueError("All segments of one critic episode must belong to the same prompt group")
         groups.setdefault(group_id, []).append(episode)
     expected_fanout = getattr(args, "n_samples_per_prompt", None)
+    if short_batch:
+        ordered = list(groups.values())
+        # Divide by prompt first so filtering a draw only shortens its own mini-batch.
+        steps = [
+            [episode for group in ordered[part] for episode in group]
+            for part in split_evenly(len(ordered), critic_steps)
+        ]
+        if all(len(step) >= dp_size for step in steps):
+            return steps
+        # Redistribute surviving episodes when a prompt-aligned step cannot occupy all ranks.
+        episodes = [episode for group in ordered for episode in group]
+        return [episodes[part] for part in split_evenly(num_episodes, critic_steps)]
     if expected_fanout and max(map(len, groups.values())) <= expected_fanout and any(
         len(group) < expected_fanout for group in groups.values()
     ):
         # Reward statistics already use the true prompt IDs. Place full groups first;
         # only the trailing survivors need to cross fixed-size optimizer boundaries.
         ordered_groups = sorted(groups.values(), key=len, reverse=True)
-        return [episode for group in ordered_groups for episode in group]
+        episodes = [episode for group in ordered_groups for episode in group]
+        return [episodes[part] for part in split_evenly(num_episodes, critic_steps)]
 
     if len(groups) % critic_steps:
         raise ValueError("Memory critic prompt group count must be divisible by critic mini-batch steps")
@@ -628,29 +646,20 @@ def _memory_critic_episode_order(
     ]
     if any(len(batch) != num_episodes // critic_steps for batch in minibatches):
         raise ValueError("Memory critic prompt groups must form equally sized critic mini-batches")
-    return [episode for batch in minibatches for episode in batch]
+    return minibatches
 
 
-def _full_history_episode_partitions(
-    args, lengths: list[int], *, batch_size: int, dp_size: int, episode_order: list[int] | None = None
-) -> list[list[int]]:
-    partitions: list[list[int]] = [[] for _ in range(dp_size)]
-    episode_order = list(range(len(lengths))) if episode_order is None else episode_order
-    for start in range(0, len(lengths), batch_size):
-        episodes = episode_order[start : start + batch_size]
-        episode_lengths = [lengths[episode] for episode in episodes]
-        if getattr(args, "balance_by_flops", False):
-            # Use the same workload estimator as the standard rollout scheduler.
-            costs = [calculate_fwd_flops([length], args) for length in episode_lengths]
-        else:
-            costs = episode_lengths
-        if args.balance_data or getattr(args, "balance_by_flops", False):
-            step = get_seqlen_balanced_partitions(costs, dp_size, equal_size=True)
-        else:
-            step = [list(range(rank, batch_size, dp_size)) for rank in range(dp_size)]
-        for partition, indices in zip(partitions, step, strict=True):
-            partition.extend(episodes[index] for index in indices)
-    return partitions
+def _full_history_episode_partitions(args, lengths, episodes, dp_size) -> list[list[int]]:
+    costs = [lengths[episode] for episode in episodes]
+    if getattr(args, "balance_by_flops", False):
+        costs = [calculate_fwd_flops([length], args) for length in costs]
+    if args.balance_data or getattr(args, "balance_by_flops", False):
+        # Zero-cost slots balance the count across ranks to within one episode.
+        # Only indices of real episodes enter the training schedule.
+        costs.extend([0] * (-len(costs) % dp_size))
+        step = get_seqlen_balanced_partitions(costs, dp_size, equal_size=True)
+        return [[episodes[i] for i in indices if i < len(episodes)] for indices in step]
+    return [episodes[rank::dp_size] for rank in range(dp_size)]
 
 
 def _memory_critic_sample(sample: Sample, siblings: list[Sample]):
