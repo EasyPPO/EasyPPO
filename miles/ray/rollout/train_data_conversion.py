@@ -524,7 +524,15 @@ def split_full_history_shards(
     else:
         episode_steps = [list(range(i, i + batch_size)) for i in range(0, num_episodes, batch_size)]
     episode_lengths = [sum(critic_lengths[row] for row in rows) for rows in critic_rows]
-    step_partitions = [_full_history_episode_partitions(args, episode_lengths, step, dp_size) for step in episode_steps]
+    critic_budget = critic_packing_budget(args)
+    step_partitions = [
+        _align_step_partition_bins(
+            _full_history_episode_partitions(args, episode_lengths, step, dp_size),
+            episode_lengths,
+            critic_budget,
+        )
+        for step in episode_steps
+    ]
     partitions = [[episode for step in step_partitions for episode in step[rank]] for rank in range(dp_size)]
     actor_partitions = [[i for episode in part for i in siblings[episode]] for part in partitions]
     critic_partitions = [[i for episode in part for i in critic_rows[episode]] for part in partitions]
@@ -534,11 +542,11 @@ def split_full_history_shards(
         [batch_size // dp_size] * dp_size for _ in range(num_episodes // batch_size)
     ]
     _pack_shard_steps(shards, partitions, siblings, actor_counts, budget)
-    critic_budget = getattr(args, "critic_max_tokens_per_gpu", None)
+    critic_budget_arg = getattr(args, "critic_max_tokens_per_gpu", None)
     _pack_shard_steps(
         critic_shards, partitions, critic_rows, [[len(rank) for rank in step] for step in step_partitions],
-        critic_packing_budget(args),
-        budget_flag="--max-tokens-per-gpu" if critic_budget is None else "--critic-max-tokens-per-gpu",
+        critic_budget,
+        budget_flag="--max-tokens-per-gpu" if critic_budget_arg is None else "--critic-max-tokens-per-gpu",
     )
     attach_value_slices(shards, critic_shards, spans)
     return shards, critic_shards
@@ -647,6 +655,53 @@ def _memory_critic_episode_steps(args, data, critic_steps, episode_rows, short_b
     if any(len(batch) != num_episodes // critic_steps for batch in minibatches):
         raise ValueError("Memory critic prompt groups must form equally sized critic mini-batches")
     return minibatches
+
+
+def _align_step_partition_bins(
+    parts: list[list[int]], lengths: list[int], budget: int
+) -> list[list[int]]:
+    """Ensure every DP rank has enough episodes to match the step's max packed microbatch count."""
+    parts = [list(part) for part in parts]
+    min_rows = min(len(part) for part in parts)
+    if min_rows <= 0:
+        return parts
+
+    def bin_count(part: list[int]) -> int:
+        if not part:
+            return 0
+        return min(len(part), len(first_fit_decreasing_pack([lengths[e] for e in part], budget)))
+
+    counts = [bin_count(part) for part in parts]
+    # Swapping a large episode from an overflowing rank (> min_rows bins) with a short episode
+    # from another rank lets the overflowing rank pack two episodes into one bin.
+    for _ in range(sum(len(p) for p in parts)):
+        if max(counts) <= min_rows:
+            break
+        over = max(range(len(parts)), key=lambda r: (counts[r], len(parts[r])))
+        best = None
+        for other in range(len(parts)):
+            if other == over or not parts[other]:
+                continue
+            src_idx = max(range(len(parts[over])), key=lambda i: lengths[parts[over][i]])
+            dst_idx = min(range(len(parts[other])), key=lambda i: lengths[parts[other][i]])
+            if lengths[parts[other][dst_idx]] >= lengths[parts[over][src_idx]]:
+                continue
+            cand_over = list(parts[over])
+            cand_other = list(parts[other])
+            cand_over[src_idx], cand_other[dst_idx] = cand_other[dst_idx], cand_over[src_idx]
+            new_over, new_other = bin_count(cand_over), bin_count(cand_other)
+            if max(new_over, new_other) < counts[over] or (
+                new_over < counts[over] and new_other <= min_rows
+            ):
+                key = (max(new_over, new_other), new_over, abs(sum(lengths[e] for e in cand_over) - sum(lengths[e] for e in cand_other)))
+                if best is None or key < best[0]:
+                    best = (key, other, cand_over, cand_other, new_over, new_other)
+        if best is None:
+            break
+        _, other, cand_over, cand_other, new_over, new_other = best
+        parts[over], parts[other] = cand_over, cand_other
+        counts[over], counts[other] = new_over, new_other
+    return parts
 
 
 def _full_history_episode_partitions(args, lengths, episodes, dp_size) -> list[list[int]]:

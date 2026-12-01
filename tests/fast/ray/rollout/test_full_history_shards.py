@@ -242,3 +242,18 @@ def test_actor_and_critic_pack_at_independent_recipe_limits(mode):
         args.critic_max_tokens_per_gpu -= 1
         with pytest.raises(ValueError, match="exceeds --critic-max-tokens-per-gpu=153599"):
             conversion.split_full_history_shards(args, actor, critic, spans, _parallel())
+
+
+def test_align_step_partition_bins_prevents_partial_batch_overflow():
+    from miles.ray.rollout.train_data_conversion import _align_step_partition_bins
+    from miles.utils.seqlen_balancing import first_fit_decreasing_pack
+
+    budget = 196_608
+    # Rank 0 has 8 episodes of 100k each (8 bins, sum 800k); Rank 1 has 7 episodes (sum 800k, 5 bins).
+    lengths = [100_000] * 8 + [180_000, 180_000, 180_000, 180_000, 30_000, 30_000, 20_000]
+    parts = [list(range(8)), list(range(8, 15))]
+    aligned = _align_step_partition_bins(parts, lengths, budget)
+    assert sorted(e for p in aligned for e in p) == list(range(15))
+    min_rows = min(len(p) for p in aligned)
+    for p in aligned:
+        assert len(first_fit_decreasing_pack([lengths[e] for e in p], budget)) <= min_rows
