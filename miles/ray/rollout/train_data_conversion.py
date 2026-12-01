@@ -9,10 +9,9 @@ from agentic_critic.critic_input import Segment
 from agentic_critic.miles_samples import critic_episode, critic_packing_budget
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
-from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule
+from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule, shuffled_step_indices
 from miles.utils.flops_utils import calculate_fwd_flops
 from miles.utils.lora.utils import is_multi_lora_enabled
-from miles.utils.misc import split_evenly
 from miles.utils.object_store import ValueSpec
 from miles.utils.seqlen_balancing import (
     expand_bins_by_splitting,
@@ -475,11 +474,13 @@ def split_full_history_shards(
     critic_data: dict[str, Any],
     spans: list[tuple[int, int, int]],
     parallel: TrainParallelConfig,
+    *,
+    rollout_id: int,
 ) -> tuple[list[dict], list[dict]]:
     """Keep each complete critic episode and all its actor segments on the same DP rank.
 
     Pack training rows within each optimizer step after episode placement.
-    The critic's prompt groups determine its optimizer-step boundaries.
+    Memory critics shuffle logical episodes before assigning steps and ranks.
     """
     if getattr(args, "critic_context_mode", "shared") not in ("full_history", "full_detach", "actor-summary"):
         raise ValueError("Episode-aligned actor/critic sharding requires --critic-context-mode full_history")
@@ -520,7 +521,12 @@ def split_full_history_shards(
     # The critic's episode ownership wins over independent actor length balancing:
     # all sibling values must be available locally for the existing value_slices.
     if memory_critic:
-        episode_steps = _memory_critic_episode_steps(args, critic_data, critic_steps, critic_rows, short_batch, dp_size)
+        needs_prompt_ids = getattr(args, "ppo_prompt_mean", False) or (
+            critic_steps > 1 and getattr(args, "critic_return_std_floor", None) is not None
+        )
+        if needs_prompt_ids and "prompt_group_ids" not in critic_data:
+            raise ValueError("Prompt-level weighting requires a prompt group identity for every sample")
+        episode_steps = shuffled_step_indices(num_episodes, critic_steps, seed=args.seed + rollout_id)
     else:
         episode_steps = [list(range(i, i + batch_size)) for i in range(0, num_episodes, batch_size)]
     episode_lengths = [sum(critic_lengths[row] for row in rows) for rows in critic_rows]
@@ -613,57 +619,6 @@ def _pack_shard_steps(shards, partitions, episode_rows, step_counts, budget, *, 
             shard["num_microbatches"].append(count)
             shard["num_rollouts"].append(sum(rank_counts))
         starts = [start + size for start, size in zip(starts, rank_counts, strict=True)]
-
-
-def _memory_critic_episode_steps(args, data, critic_steps, episode_rows, short_batch, dp_size) -> list[list[int]]:
-    """Keep prompt siblings in one critic step when every rank can receive real episodes."""
-    num_episodes = len(episode_rows)
-    if critic_steps == 1:
-        return [list(range(num_episodes))]
-    group_ids = data.get("prompt_group_ids")
-    if group_ids is None or len(group_ids) != len(data["tokens"]):
-        raise ValueError("Memory critic mini-batches require a prompt group identity for every episode")
-    groups: dict[int, list[int]] = {}
-    for episode, rows in enumerate(episode_rows):
-        group_id = group_ids[rows[0]]
-        if any(group_ids[row] != group_id for row in rows):
-            raise ValueError("All segments of one critic episode must belong to the same prompt group")
-        groups.setdefault(group_id, []).append(episode)
-    expected_fanout = getattr(args, "n_samples_per_prompt", None)
-    if short_batch:
-        ordered = list(groups.values())
-        # Divide by prompt first so filtering a draw only shortens its own mini-batch.
-        steps = [
-            [episode for group in ordered[part] for episode in group]
-            for part in split_evenly(len(ordered), critic_steps)
-        ]
-        if all(len(step) >= dp_size for step in steps):
-            return steps
-        # Redistribute surviving episodes when a prompt-aligned step cannot occupy all ranks.
-        episodes = [episode for group in ordered for episode in group]
-        return [episodes[part] for part in split_evenly(num_episodes, critic_steps)]
-    if expected_fanout and max(map(len, groups.values())) <= expected_fanout and any(
-        len(group) < expected_fanout for group in groups.values()
-    ):
-        # Reward statistics already use the true prompt IDs. Place full groups first;
-        # only the trailing survivors need to cross fixed-size optimizer boundaries.
-        ordered_groups = sorted(groups.values(), key=len, reverse=True)
-        episodes = [episode for group in ordered_groups for episode in group]
-        return [episodes[part] for part in split_evenly(num_episodes, critic_steps)]
-
-    if len(groups) % critic_steps:
-        raise ValueError("Memory critic prompt group count must be divisible by critic mini-batch steps")
-    if expected_fanout is not None and any(len(group) != expected_fanout for group in groups.values()):
-        raise ValueError("Memory critic mini-batches require complete n_samples_per_prompt response groups")
-    groups_per_step = len(groups) // critic_steps
-    ordered_groups = list(groups.values())
-    minibatches = [
-        [episode for group in ordered_groups[start : start + groups_per_step] for episode in group]
-        for start in range(0, len(groups), groups_per_step)
-    ]
-    if any(len(batch) != num_episodes // critic_steps for batch in minibatches):
-        raise ValueError("Memory critic prompt groups must form equally sized critic mini-batches")
-    return minibatches
 
 
 def _best_fit_decreasing_pack(lengths: list[int], budget: int) -> list[list[int]]:

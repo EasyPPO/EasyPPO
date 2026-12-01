@@ -15,6 +15,7 @@ from miles.backends.training_utils.data.rollout import get_critic_train_schedule
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState, set_parallel_state
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.utils import object_store
+from miles.utils.timer import timer
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -111,7 +112,7 @@ def test_step_count_must_divide_the_rollout_count():
 
 
 @pytest.mark.parametrize("mode", ["full_detach", "actor-summary"])
-def test_prompt_group_schedule_is_consumed_by_both_native_iterator_entries(mode):
+def test_episode_schedule_is_consumed_by_both_native_iterator_entries(mode):
     args = Namespace(
         critic_context_mode=mode,
         critic_num_steps_per_rollout=2,
@@ -132,7 +133,10 @@ def test_prompt_group_schedule_is_consumed_by_both_native_iterator_entries(mode)
 
 def test_memory_schedule_refuses_missing_or_mismatched_precomputed_steps():
     args = Namespace(
-        critic_context_mode="full_detach", critic_num_steps_per_rollout=2, use_dynamic_global_batch_size=False
+        critic_context_mode="full_detach",
+        critic_num_steps_per_rollout=2,
+        use_dynamic_global_batch_size=False,
+        global_batch_size=4,
     )
     with pytest.raises(ValueError, match="rollout-computed"):
         get_critic_train_schedule(args, _rollout_data([10] * 4), rollout_id=0, num_rollouts=[4])
@@ -206,6 +210,7 @@ def test_native_critic_fixes_all_old_values_before_four_preplanned_updates(monke
         "compute_advantages_and_returns": advantages,
         "train_dump": SimpleNamespace(save_debug_critic_values=lambda *a, **k: None),
         "train": train,
+        "timer": timer,
         "object_store": object_store,
         "CRITIC_VALUES_VALUE_SPEC": {},
     }
@@ -223,9 +228,9 @@ def test_prompt_mean_scales_segmented_ppo_advantages_after_masking(monkeypatch):
     # Group 3 spans two segments. Group 4 has a shorter episode and group 5
     # contributes to the denominator with zero learning signal.
     data = {
-        "prompt_group_ids": [3, 3, 4, 5],
-        "advantages": [torch.tensor(a, dtype=torch.float) for a in ([2, 2], [8, 2], [-1], [0, 0])],
-        "loss_masks": [torch.tensor(m) for m in ([1, 1], [0, 1], [1], [1, 1])],
+        "prompt_group_ids": [3, 4, 3, 5],
+        "advantages": [torch.tensor(a, dtype=torch.float) for a in ([2, 2], [-1], [8, 2], [0, 0])],
+        "loss_masks": [torch.tensor(m) for m in ([1, 1], [1], [0, 1], [1, 1])],
     }
     objective.scale_ppo_advantages_to_prompt_mean(data)
     token_sum = sum((a * m).sum() for a, m in zip(data["advantages"], data["loss_masks"], strict=True))

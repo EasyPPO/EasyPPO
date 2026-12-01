@@ -700,8 +700,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
         num_rollouts = get_num_rollouts(self.args, rollout_data, len(num_microbatches))
         if getattr(self.args, "critic_num_steps_per_rollout", None) is not None:
-            # Consume the prompt-group plan when supplied; ordinary critic
-            # shards retain their existing per-rank shuffled mini-batches.
             data_iterator, num_microbatches, num_rollouts = get_critic_train_schedule(
                 self.args, rollout_data, rollout_id=rollout_id, num_rollouts=num_rollouts
             )

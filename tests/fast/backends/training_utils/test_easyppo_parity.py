@@ -33,7 +33,6 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from miles.backends.training_utils.data.rollout import _shuffled_step_indices
 from miles.backends.training_utils.loss.objective import (
     compute_advantages_and_returns,
     drop_truncated_samples_from_actor_loss,
@@ -44,6 +43,7 @@ from miles.backends.training_utils.metrics.log_utils import (
     explained_variance_from_stats,
 )
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data
+from miles.utils.dp_schedule import shuffled_step_indices
 from miles.utils.types import Sample
 from tests.fast.backends.training_utils.loss.loss_test_utils import make_args, make_parallel_state
 
@@ -285,7 +285,7 @@ def _set_response_lens(rollout: _Rollout, response_lens: list[int], g: torch.Gen
 def _critic_steps(rollout: _Rollout, seed: int) -> list[list[int]]:
     """Critic mini-batches as the port schedules them; both sides train on the same rows."""
     num_steps = NUM_CRITIC_STEPS if rollout.batch_size % NUM_CRITIC_STEPS == 0 else 1
-    return _shuffled_step_indices(rollout.batch_size, num_steps, seed=seed)
+    return shuffled_step_indices(rollout.batch_size, num_steps, seed=seed)
 
 
 # ---------------------------------------------------------------------------
@@ -764,10 +764,10 @@ def test_flags_off_conversion_adds_no_weights_and_accepts_all_truncated():
 
 @pytest.mark.parametrize(("num_samples", "num_steps"), [(64, 4), (128, 4), (10, 4), (7, 1)])
 def test_shuffled_step_indices_partition_the_samples(num_samples, num_steps):
-    steps = _shuffled_step_indices(num_samples, num_steps, seed=11)
+    steps = shuffled_step_indices(num_samples, num_steps, seed=11)
     assert len(steps) == num_steps
     assert sorted(i for step in steps for i in step) == list(range(num_samples))
     assert max(len(step) for step in steps) - min(len(step) for step in steps) <= 1
-    assert steps == _shuffled_step_indices(num_samples, num_steps, seed=11)
+    assert steps == shuffled_step_indices(num_samples, num_steps, seed=11)
     if num_samples >= 64:
-        assert steps != _shuffled_step_indices(num_samples, num_steps, seed=12)
+        assert steps != shuffled_step_indices(num_samples, num_steps, seed=12)

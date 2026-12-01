@@ -46,7 +46,7 @@ class ScriptArgs(async_ppo.ScriptArgs):
     compact_threshold: int = 16384
     summary_tokens: int = 6144
     max_tokens_per_gpu: int = 120 * 1024
-    critic_max_tokens_per_gpu: int = 192 * 1024
+    critic_max_tokens_per_gpu: int = 160 * 1024
     score_centering_candidates: int = 32
     score_centering_recompute_loss: bool = False
     max_total_tokens: int = 100 * 1024

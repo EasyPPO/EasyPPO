@@ -57,9 +57,8 @@ def test_four_critic_steps_with_inverse_std_support_dp_two_and_four(mode, tp_siz
     _validate_easyppo_args(_args(critic_context_mode=mode, tensor_model_parallel_size=tp_size))
 
 
-def test_prompt_responses_may_span_dp_ranks_within_one_global_minibatch():
-    # One prompt per global minibatch, four of its responses per DP rank.
-    _validate_easyppo_args(_args(rollout_batch_size=4, n_samples_per_prompt=16))
+def test_prompt_count_need_not_divide_critic_steps():
+    _validate_easyppo_args(_args(rollout_batch_size=5, n_samples_per_prompt=16))
 
 
 @pytest.mark.parametrize("floor", [float("nan"), float("inf"), -float("inf"), 0.0, -0.075])
@@ -69,9 +68,9 @@ def test_inverse_std_floor_must_be_finite_and_positive(floor, mode):
         _validate_easyppo_args(_args(critic_context_mode=mode, critic_return_std_floor=floor))
 
 
-@pytest.mark.parametrize("steps", [3, 64])
-def test_critic_steps_must_divide_complete_prompt_groups(steps):
-    with pytest.raises(ValueError, match="prompt group count.*divisible"):
+@pytest.mark.parametrize("steps", [3, 1024])
+def test_critic_steps_must_divide_episode_count(steps):
+    with pytest.raises(ValueError, match="episode count.*divisible"):
         _validate_easyppo_args(_args(critic_num_steps_per_rollout=steps))
 
 
@@ -82,7 +81,7 @@ def test_memory_critic_requires_positive_prompt_and_response_counts(prompts, res
 
 
 def test_critic_minibatch_episode_count_must_divide_actor_dp():
-    with pytest.raises(ValueError, match="mini-batch episode count.*actor DP"):
+    with pytest.raises(ValueError, match="episode count.*trainer DP"):
         _validate_easyppo_args(_args(rollout_batch_size=4, n_samples_per_prompt=2))
 
 

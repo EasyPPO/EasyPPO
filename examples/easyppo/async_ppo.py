@@ -15,6 +15,7 @@ from typing import Literal
 
 import agentic_critic
 from agentic_critic.fcs_env import DEFAULT_MAX_SUBMISSIONS, DEFAULT_MAX_TURNS
+from agentic_critic.miles_samples import validate_memory_critic_batch_size
 from examples.easyppo.frontiersmith import DEFAULT_SGLANG_SERVER_CONCURRENCY, DOCKER_JUDGE_URL
 from miles.utils.external_utils import command_utils as U
 from miles.utils.external_utils.command_utils.base_backend import BaseCommandBackend
@@ -218,17 +219,13 @@ def _validate(args: ScriptArgs) -> None:
         raise ValueError("SGLang server concurrency must be positive")
     if args.tensor_model_parallel_size <= 0 or trainer_gpus % args.tensor_model_parallel_size:
         raise ValueError("Training GPUs must divide into complete tensor-parallel groups")
-    # DP partitions episodes; one prompt's responses may span several ranks.
+    dp_size = trainer_gpus // args.tensor_model_parallel_size
     global_batch_size = args.rollout_batch_size * args.samples_per_prompt
-    if args.rollout_batch_size <= 0 or global_batch_size % (trainer_gpus // args.tensor_model_parallel_size):
+    if args.rollout_batch_size <= 0 or global_batch_size % dp_size:
         raise ValueError("Rollout episode batch must be positive and divisible by trainer DP size")
     if args.samples_per_prompt <= 1 or args.critic_steps_per_rollout <= 0:
         raise ValueError("Inverse-std training requires repeated samples and positive critic steps")
-    if args.rollout_batch_size % args.critic_steps_per_rollout:
-        raise ValueError("Critic mini-batches must contain complete prompt groups")
-    critic_mini_batch = args.rollout_batch_size * args.samples_per_prompt // args.critic_steps_per_rollout
-    if critic_mini_batch % (trainer_gpus // args.tensor_model_parallel_size):
-        raise ValueError("Each critic mini-batch must distribute equal episode counts across trainer DP")
+    validate_memory_critic_batch_size(global_batch_size, args.critic_steps_per_rollout, dp_size)
     if not math.isfinite(args.critic_return_std_floor) or args.critic_return_std_floor <= 0:
         raise ValueError("Critic inverse-std floor must be finite and positive")
     if args.eval_max_tasks < 0 or args.eval_subset_seed < 0:

@@ -6,6 +6,7 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from agentic_critic.miles_samples import validate_memory_critic_batch_size
 from examples.easyppo.frontiersmith import (
     SYNC_EVAL_SAMPLES_PER_PROMPT,
     SYNC_TERMINAL_ENVIRONMENT,
@@ -96,12 +97,11 @@ class Config:
             raise ValueError(
                 "Use a positive rollout batch and critic step count, with at least two samples per prompt"
             )
-        if self.rollout_batch_size % self.critic_steps_per_rollout:
-            raise ValueError("Critic mini-batches must contain complete prompt groups")
-        if (self.rollout_batch_size * self.samples_per_prompt // self.critic_steps_per_rollout) % (
-            self.nodes * self.gpus // self.tensor_model_parallel_size
-        ):
-            raise ValueError("Critic mini-batches must divide evenly across training data-parallel ranks")
+        validate_memory_critic_batch_size(
+            self.rollout_batch_size * self.samples_per_prompt,
+            self.critic_steps_per_rollout,
+            self.nodes * self.gpus // self.tensor_model_parallel_size,
+        )
 
     @property
     def output(self):

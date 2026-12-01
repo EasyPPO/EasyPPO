@@ -16,7 +16,7 @@ from miles.backends.training_utils.loss.hub import losses as native_losses
 from miles.backends.training_utils.loss.objective import drop_truncated_samples_from_actor_loss
 from miles.ray.rollout import rollout_executor as executor_module
 from miles.ray.rollout.rollout_executor import RolloutExecutor
-from miles.ray.rollout.train_data_conversion import build_critic_samples, split_full_history_shards
+from miles.ray.rollout.train_data_conversion import build_critic_samples
 from miles.utils import object_store
 from miles.utils.data import process_rollout_data
 from miles.utils.dp_schedule import TrainParallelConfig
@@ -96,6 +96,7 @@ def _executor(monkeypatch, *, mode, dp_size, balance, samples, num_groups=32, fa
         n_samples_per_prompt=fanout,
         max_tokens_per_gpu=1000,
         critic_num_steps_per_rollout=critic_steps,
+        seed=1234,
         critic_return_std_floor=0.075,
         filter_truncated_in_actor_loss=True,
         balance_data=balance,
@@ -140,7 +141,7 @@ def _critic_steps(monkeypatch, args, critic, dp_size=1):
 
 def _step_groups(critic, indices):
     # Actor-summary keeps several independent rows for one response. Count each
-    # logical response only once when checking complete global prompt groups.
+    # logical response only once when checking the step's prompt distribution.
     groups = {critic["rollout_ids"][index]: critic["prompt_group_ids"][index] for index in indices}
     return list(groups.values())
 
@@ -210,9 +211,8 @@ async def test_group_variance_four_steps_and_actor_filter_survive_executor_pack_
                 assert sibling["rollout_ids"] == critic["rollout_ids"]
                 assert sibling["micro_batch_indices"] == critic["micro_batch_indices"]
     assert sorted(seen_episodes) == list(range(1000, 1512))
-    assert [len(groups) for groups in groups_per_step] == [8] * 4
-    assert all(set(groups.values()) == {16} for groups in groups_per_step)
-    assert len(set.union(*(set(groups) for groups in groups_per_step))) == 32
+    assert sum(groups_per_step, Counter()) == Counter({group: 16 for group in expected_weights})
+    assert all(len(groups) > 8 for groups in groups_per_step)
     assert executor.args.filter_truncated_in_actor_loss  # Critic args were copied, not mutated.
 
 
@@ -220,11 +220,10 @@ async def test_group_variance_four_steps_and_actor_filter_survive_executor_pack_
 @pytest.mark.parametrize("mode", ["full_detach", "actor-summary"])
 @pytest.mark.parametrize("balance", [False, True])
 async def test_prompt_groups_can_span_dp_ranks_with_equal_episode_batches(monkeypatch, mode, balance):
-    # Twelve prompt groups need not divide DP=8: 192 actor episodes and each
-    # 48-episode critic mini-batch do. Each step retains three complete groups.
+    # With ten prompts, each of the four steps has 40 episodes to distribute over eight ranks.
     samples, _ = _samples()
-    samples = [sample for sample in samples if sample.group_index < 100 + 12 * 7]
-    executor = _executor(monkeypatch, mode=mode, dp_size=8, balance=balance, samples=samples, num_groups=12)
+    samples = [sample for sample in samples if sample.group_index < 100 + 10 * 7]
+    executor = _executor(monkeypatch, mode=mode, dp_size=8, balance=balance, samples=samples, num_groups=10)
     pack = await executor.get(0)
     groups_per_step = [Counter() for _ in range(4)]
     seen = []
@@ -236,18 +235,16 @@ async def test_prompt_groups_can_span_dp_ranks_with_equal_episode_batches(monkey
             executor.args, pack.for_critic().data_ref, rank, _parallel(dp_size=8), witness_info=None
         )
         with actor_result, critic_result:
-            assert actor["num_rollouts"] == [192]
+            assert actor["num_rollouts"] == [160]
             assert actor["num_microbatches"] == [1]
-            assert critic["num_rollouts"] == [48] * 4
+            assert critic["num_rollouts"] == [40] * 4
             assert critic["num_microbatches"] == [1] * 4
             seen.extend(set(critic["rollout_ids"]))
             for step, indices in enumerate(_critic_steps(monkeypatch, executor.args, critic)):
-                assert len(_step_groups(critic, indices)) == 6
+                assert len(_step_groups(critic, indices)) == 5
                 groups_per_step[step].update(_step_groups(critic, indices))
-    assert len(seen) == len(set(seen)) == 192
-    assert [len(groups) for groups in groups_per_step] == [3] * 4
-    assert all(set(groups.values()) == {16} for groups in groups_per_step)
-    assert len(set.union(*(set(groups) for groups in groups_per_step))) == 12
+    assert len(seen) == len(set(seen)) == 160
+    assert sum(groups_per_step, Counter()) == Counter({100 + group * 7: 16 for group in range(10)})
 
 
 @pytest.mark.asyncio
@@ -358,10 +355,13 @@ async def test_filtered_terminus_batch_trains_each_survivor_once(monkeypatch, mo
         monkeypatch, mode=mode, dp_size=dp_size, balance=balance, samples=samples, fanout=12, critic_steps=8
     )
     executor.args.allow_partial_train_step = True
+    executor.args.max_tokens_per_gpu = 32
+    executor.args.critic_max_tokens_per_gpu = 40
     pack = await executor.get(0)
     seen = []
     actor_rows = Counter()
-    critic_groups = [set() for _ in range(8)]
+    step_episodes = [set() for _ in range(8)]
+    rank_counts = []
     for rank in range(dp_size):
         actor, actor_result = process_rollout_data(
             executor.args, pack.data_ref, rank, _parallel(dp_size=dp_size), witness_info=None
@@ -378,12 +378,21 @@ async def test_filtered_terminus_batch_trains_each_survivor_once(monkeypatch, mo
             seen.extend(set(critic["rollout_ids"]))
             schedule = _critic_steps(monkeypatch, executor.args, critic, dp_size)
             assert sorted(row for step in schedule for row in step) == list(range(len(critic["tokens"])))
-            for groups, indices in zip(critic_groups, schedule, strict=True):
-                groups.update(_step_groups(critic, indices))
+            for episodes, indices in zip(step_episodes, schedule, strict=True):
+                rank_episodes = {critic["rollout_ids"][i] for i in indices}
+                assert episodes.isdisjoint(rank_episodes)
+                episodes.update(rank_episodes)
+            rank_counts.append((actor["num_microbatches"], critic["num_microbatches"]))
+            for shard, budget in ((actor, 32), (critic, 40)):
+                assert all(
+                    0 < sum(shard["total_lengths"][i] for i in batch) <= budget
+                    for batch in shard["micro_batch_indices"]
+                )
     assert actor_rows == Counter(s.rollout_id for s in samples)
     assert sorted(seen) == sorted(1000 + index for index in survivors)
-    assert all(len(groups) == 4 for groups in critic_groups)
-    assert len(set.union(*critic_groups)) == 32
+    assert [len(episodes) for episodes in step_episodes] == [48] * 5 + [47] * 3
+    assert all(counts == rank_counts[0] for counts in rank_counts)
+    assert max(rank_counts[0][1]) > 1
 
 
 @pytest.mark.asyncio
@@ -426,36 +435,60 @@ async def test_full_detach_384_valid_trials_with_incomplete_prompt_groups(monkey
     assert sorted(seen) == list(range(1001, 1385))
 
 
-@pytest.mark.parametrize(
-    "groups,fanout,message",
-    [
-        (None, 2, "prompt group identity"),
-        ([0, 0, 1, 1, 2, 2, 2, 2], 2, "group count"),
-        ([0, 1, 1, 1, 2, 2, 3, 3], 2, "complete n_samples_per_prompt"),
-        ([0, 1, 1, 1, 2, 2, 3, 3], None, "equally sized"),
-    ],
-)
-def test_invalid_prompt_group_layouts_fail_before_shards_are_published(groups, fanout, message):
-    data = {"tokens": [[1, 2]] * 8, "response_lengths": [1] * 8}
-    critic = dict(data)
-    if groups is not None:
-        critic["prompt_group_ids"] = groups
-    args = SimpleNamespace(
-        critic_context_mode="full_detach",
-        use_dynamic_batch_size=True,
-        global_batch_size=8,
-        max_tokens_per_gpu=100,
-        critic_num_steps_per_rollout=4,
-        n_samples_per_prompt=fanout,
-        balance_data=False,
-    )
-    with pytest.raises(ValueError, match=message):
-        split_full_history_shards(args, data, critic, [(episode, 0, 1) for episode in range(8)], _parallel(dp_size=2))
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full_detach", "actor-summary"])
+async def test_episode_permutation_is_reproducible_before_dp_placement(monkeypatch, mode):
+    samples, _ = _samples()
+    # Start in prompt order so a permutation of rows or whole prompts cannot pass.
+    samples = sorted((s for s in samples if s.index < 32), key=lambda s: (s.index, s.metadata["segment"]))
+
+    async def schedule(rollout_id, seed, dp_size, balance):
+        executor = _executor(
+            monkeypatch, mode=mode, dp_size=dp_size, balance=balance, samples=samples, num_groups=2
+        )
+        executor.args.seed = seed
+        pack = await executor.get(rollout_id)
+        steps = [set() for _ in range(4)]
+        rank_plans = []
+        for rank in range(dp_size):
+            critic, result = process_rollout_data(
+                executor.args, pack.for_critic().data_ref, rank, _parallel(dp_size=dp_size), witness_info=None
+            )
+            with result:
+                rank_plans.append((critic["rollout_ids"], critic["micro_batch_indices"]))
+                for step, rows in zip(steps, _critic_steps(monkeypatch, executor.args, critic, dp_size), strict=True):
+                    ids = {critic["rollout_ids"][i] for i in rows}
+                    assert len(ids) == 8 // dp_size
+                    assert step.isdisjoint(ids)
+                    step.update(ids)
+        assert sorted(episode for step in steps for episode in step) == list(range(1000, 1032))
+        return steps, rank_plans
+
+    steps, plans = await schedule(7, 42, 2, False)
+    assert all(min(step) < 1016 <= max(step) for step in steps)
+    assert (steps, plans) == await schedule(7, 42, 2, False)
+    assert steps == (await schedule(7, 42, 4, True))[0]
+    assert steps != (await schedule(8, 42, 2, False))[0]
+    assert steps != (await schedule(7, 43, 2, False))[0]
 
 
-def test_one_episode_cannot_mix_prompt_group_identities():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_mean,std_floor", [(True, None), (False, 0.075)])
+async def test_prompt_weighting_requires_prompt_identity(monkeypatch, prompt_mean, std_floor):
+    samples, _ = _samples()
+    for sample in samples:
+        sample.group_index = None
+    executor = _executor(monkeypatch, mode="full_detach", dp_size=2, balance=False, samples=samples)
+    executor.args.ppo_prompt_mean = prompt_mean
+    executor.args.critic_return_std_floor = std_floor
+    with pytest.raises(ValueError, match="prompt group identity"):
+        await executor.get(0)
+
+
+@pytest.mark.parametrize("mode", ["full_detach", "actor-summary"])
+def test_one_episode_cannot_mix_prompt_group_identities(mode):
     samples, _ = _samples()
     same_episode = [sample for sample in samples if sample.rollout_id == 1031]
     same_episode[-1].group_index += 1
     with pytest.raises(ValueError, match="same prompt group"):
-        build_critic_samples(same_episode, context_mode="full_detach")
+        build_critic_samples(same_episode, context_mode=mode)

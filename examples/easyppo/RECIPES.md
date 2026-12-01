@@ -57,17 +57,16 @@ launches an initial block of 35 groups (560 episodes) and cancels the unused tai
 top-k=-1. Training seed is 1234; the data-shuffle seed is 42.
 
 The actor performs one optimizer update over the accepted round. The critic
-runs one epoch over four mini-batches, each **8 groups × 16 = 128 episodes**,
-with one optimizer update per mini-batch. A prompt group stays within one
-critic update. Its episodes can occupy different DP shards; each episode's
-segments retain matching actor/value placement.
+shuffles the accepted episodes using the training seed plus the rollout ID and
+runs one epoch over four disjoint mini-batches of **128 episodes** each.
+Each episode's actor segments and critic values share one DP rank.
 
 With PP=CP=1, let `D=trainer_GPUs/TP`, `P` be accepted prompt groups,
 `n` episodes per group, and `K` critic steps. The batch constraints are:
 
 ```text
 (P*n) % D       = 0       # Actor episodes distribute evenly across DP
-P % K           = 0       # Critic updates contain complete prompt groups
+(P*n) % K       = 0       # Critic updates contain equal numbers of episodes
 (P*n/K) % D     = 0       # Each critic mini-batch distributes evenly across DP
 ```
 
@@ -79,7 +78,7 @@ An episode can produce multiple physical actor samples after compaction.
 Those segments share one terminal reward, episode identity, and critic weight.
 They do not increase the logical batch or count as independent return samples.
 
-Episode ownership and the four prompt-group mini-batches are expressed through
+Episode ownership and the four critic mini-batches are expressed through
 `micro_batch_indices`, `num_microbatches`, and `num_rollouts`
 schedule fields. Actor and critic segments of one episode share DP placement;
 `value_slices` maps the native critic outputs back to the actor response spans.

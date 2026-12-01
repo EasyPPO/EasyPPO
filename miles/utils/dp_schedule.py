@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any, NamedTuple
 
+import torch
+
 from miles.utils.flops_utils import calculate_fwd_flops
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.seqlen_balancing import (
@@ -31,6 +33,19 @@ class DPSchedule(NamedTuple):
     micro_batch_indices: list[list[list[int]]]
     num_microbatches: list[int]  # (num_steps,): shared micro-batch counts for every rank
     num_rollouts: list[int]  # (num_steps,): distinct rollout counts
+
+
+def shuffled_step_indices(num_samples: int, num_steps: int, *, seed: int) -> list[list[int]]:
+    """Split one seeded random permutation of ``range(num_samples)`` into ``num_steps`` slices.
+
+    The first slices take any remainder, so step sizes differ by at most one.
+    """
+    assert (
+        num_samples >= num_steps
+    ), f"--critic-num-steps-per-rollout {num_steps} exceeds the {num_samples} samples available"
+    generator = torch.Generator().manual_seed(seed)
+    permutation = torch.randperm(num_samples, generator=generator)
+    return [chunk.tolist() for chunk in torch.tensor_split(permutation, num_steps)]
 
 
 def _calculate_workloads(step_lengths, args):

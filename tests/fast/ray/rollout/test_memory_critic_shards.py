@@ -80,6 +80,7 @@ def test_memory_modes_build_own_episode_and_return_actor_spans(mode):
         global_batch_size=1,
         max_tokens_per_gpu=100,
         critic_num_steps_per_rollout=1,
+        seed=42,
         balance_data=False,
     )
 
@@ -91,7 +92,7 @@ def test_memory_modes_build_own_episode_and_return_actor_spans(mode):
         }
 
     actor_shards, critic_shards = split_full_history_shards(
-        args, rows(samples), rows(critic), spans, _parallel(dp_size=1)
+        args, rows(samples), rows(critic), spans, _parallel(dp_size=1), rollout_id=0
     )
     responses = [sample.tokens[-sample.response_length :] for sample in critic]
     shipped = [responses[row][start : start + length] for row, start, length in critic_shards[0]["value_slices"]]
@@ -164,6 +165,7 @@ async def test_executor_sc_actor_and_memory_critic_have_separate_conversion_cont
         global_batch_size=1,
         max_tokens_per_gpu=100,
         critic_num_steps_per_rollout=1,
+        seed=42,
         delay_split_train_data_by_dp=False,
         debug_rollout_only=False,
         debug_train_only=False,

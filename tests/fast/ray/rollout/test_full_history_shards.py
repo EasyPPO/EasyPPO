@@ -38,6 +38,7 @@ def _args(**overrides):
             "balance_data": False,
             "max_tokens_per_gpu": 1000,
             "critic_num_steps_per_rollout": 2,
+            "seed": 42,
             **overrides,
         }
     )
@@ -89,7 +90,7 @@ def test_every_segment_and_value_is_local_and_visited_once(dp_size, balance, num
     actor, critic, spans = _data(num_episodes)
     original = deepcopy((actor, critic, spans))
     actors, critics = conversion.split_full_history_shards(
-        _args(balance_data=balance), actor, critic, spans, _parallel(dp_size=dp_size)
+        _args(balance_data=balance), actor, critic, spans, _parallel(dp_size=dp_size), rollout_id=0
     )
     assert (actor, critic, spans) == original
     seen_actor, seen_critic = [], []
@@ -125,7 +126,7 @@ def test_regression_independent_splits_fail_but_joint_split_succeeds():
     critics = conversion.split_train_data_by_dp_raw(args, deepcopy(critic), dp_size=2)
     with pytest.raises(AssertionError, match="different data-parallel ranks"):
         conversion.attach_value_slices(actors, critics, spans)
-    conversion.split_full_history_shards(args, actor, critic, spans, _parallel(dp_size=2))
+    conversion.split_full_history_shards(args, actor, critic, spans, _parallel(dp_size=2), rollout_id=0)
 
 
 @pytest.mark.parametrize("balance", [False, True])
@@ -167,7 +168,7 @@ def test_unsupported_layouts_fail_explicitly(overrides, parallel, match):
     actor, critic, spans = _data()
     with pytest.raises(ValueError, match=match):
         conversion.split_full_history_shards(
-            _args(**overrides), actor, critic, spans, _parallel(dp_size=2, **parallel)
+            _args(**overrides), actor, critic, spans, _parallel(dp_size=2, **parallel), rollout_id=0
         )
 
 
@@ -175,7 +176,7 @@ def test_invalid_span_fails_before_publishing_shards():
     actor, critic, spans = _data()
     spans[0] = (500, 0, 2)
     with pytest.raises(ValueError, match="Invalid full_history critic span"):
-        conversion.split_full_history_shards(_args(), actor, critic, spans, _parallel(dp_size=2))
+        conversion.split_full_history_shards(_args(), actor, critic, spans, _parallel(dp_size=2), rollout_id=0)
 
 
 def test_flops_balance_uses_episode_costs(monkeypatch):
@@ -187,7 +188,9 @@ def test_flops_balance_uses_episode_costs(monkeypatch):
         return sum(x * x for x in lengths)
 
     monkeypatch.setattr(conversion, "calculate_fwd_flops", estimate)
-    conversion.split_full_history_shards(_args(balance_by_flops=True), actor, critic, spans, _parallel(dp_size=2))
+    conversion.split_full_history_shards(
+        _args(balance_by_flops=True), actor, critic, spans, _parallel(dp_size=2), rollout_id=0
+    )
     assert lengths_seen == list(map(len, critic["tokens"]))
 
 
@@ -233,7 +236,9 @@ def test_actor_and_critic_pack_at_independent_recipe_limits(mode):
         spans = [(0, 0, 1), (1, 0, 1)]
     args = _args(critic_context_mode=mode, global_batch_size=1, critic_num_steps_per_rollout=1,
                  max_tokens_per_gpu=120 * 1024, critic_max_tokens_per_gpu=150 * 1024)
-    (actor_shard,), (critic_shard,) = conversion.split_full_history_shards(args, actor, critic, spans, _parallel())
+    (actor_shard,), (critic_shard,) = conversion.split_full_history_shards(
+        args, actor, critic, spans, _parallel(), rollout_id=0
+    )
     assert actor_shard["micro_batch_indices"] == [[0], [1]]
     assert critic_shard["micro_batch_indices"] == [list(range(len(critic["tokens"])))]
     assert critic_shard["value_slices"] == spans
@@ -241,7 +246,7 @@ def test_actor_and_critic_pack_at_independent_recipe_limits(mode):
     if mode == "full_detach":
         args.critic_max_tokens_per_gpu -= 1
         with pytest.raises(ValueError, match="exceeds --critic-max-tokens-per-gpu=153599"):
-            conversion.split_full_history_shards(args, actor, critic, spans, _parallel())
+            conversion.split_full_history_shards(args, actor, critic, spans, _parallel(), rollout_id=0)
 
 
 def test_align_step_partition_bins_prevents_partial_batch_overflow():

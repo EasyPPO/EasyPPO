@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 from sglang_router.launch_router import RouterArgs
 
-from agentic_critic.miles_samples import memory_critic_dp_size
+from agentic_critic.miles_samples import memory_critic_dp_size, validate_memory_critic_batch_size
 from miles.backends.megatron_utils.megatron_config import (
     ACTOR_ROLE,
     CRITIC_ROLE,
@@ -1708,7 +1708,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "critic reads each actor task/summary segment with independent attention boundaries. "
                 "Both memory modes currently require PP=CP=1, gamma=lambda=1, "
                 "one actor optimizer step per rollout and token-mean value loss; "
-                "--critic-num-steps-per-rollout controls prompt-group-aligned critic mini-batches.",
+                "--critic-num-steps-per-rollout controls the number of shuffled episode mini-batches.",
             )
             parser.add_argument(
                 "--critic-load",
@@ -4477,18 +4477,13 @@ def _validate_memory_critic_args(args) -> None:
 
 
 def _validate_memory_critic_batching(args) -> None:
-    """Reject impossible prompt-group/DP schedules before launching rollouts."""
+    """Reject impossible episode/DP schedules before launching rollouts."""
     critic_steps = args.critic_num_steps_per_rollout or 1
     if args.rollout_batch_size is None or args.rollout_batch_size <= 0 or args.n_samples_per_prompt <= 0:
         raise ValueError("Memory critic requires positive rollout prompt and response counts")
-    if args.rollout_batch_size % critic_steps:
-        raise ValueError("Memory critic prompt group count must be divisible by critic mini-batch steps")
-    dp_size = memory_critic_dp_size(args)
-    episodes_per_step = args.rollout_batch_size * args.n_samples_per_prompt // critic_steps
-    # Whole prompt groups share a global critic optimizer step; their responses
-    # may be split across DP ranks by the existing episode placement planner.
-    if episodes_per_step % dp_size:
-        raise ValueError("Memory critic mini-batch episode count must be divisible by the actor DP size")
+    validate_memory_critic_batch_size(
+        args.rollout_batch_size * args.n_samples_per_prompt, critic_steps, memory_critic_dp_size(args)
+    )
 
 
 def validate_async_off_policy_correction(args) -> None:

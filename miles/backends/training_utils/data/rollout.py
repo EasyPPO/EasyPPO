@@ -12,7 +12,7 @@ from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.data import get_minimum_num_micro_batch_size, process_rollout_data
-from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.dp_schedule import TrainParallelConfig, shuffled_step_indices
 from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
 from miles.utils.object_store import ObjectStoreGetResult
 from miles.utils.ray_utils import Box
@@ -468,21 +468,6 @@ def get_num_rollouts(args: Namespace, rollout_data: RolloutBatch, num_steps: int
     return [rollout_data.get("dynamic_global_batch_size", args.global_batch_size)] * num_steps
 
 
-def _shuffled_step_indices(num_samples: int, num_steps: int, *, seed: int) -> list[list[int]]:
-    """Split one seeded random permutation of ``range(num_samples)`` into ``num_steps`` slices.
-
-    The slices are equal when ``num_steps`` divides ``num_samples`` and otherwise
-    differ by at most one sample (a rollout-side DP schedule can leave ranks
-    with sample counts that are not a multiple of ``num_steps``).
-    """
-    assert (
-        num_samples >= num_steps
-    ), f"--critic-num-steps-per-rollout {num_steps} exceeds the {num_samples} samples of this DP rank"
-    generator = torch.Generator().manual_seed(seed)
-    permutation = torch.randperm(num_samples, generator=generator)
-    return [chunk.tolist() for chunk in torch.tensor_split(permutation, num_steps)]
-
-
 def get_critic_train_schedule(
     args: Namespace,
     rollout_data: RolloutBatch,
@@ -493,7 +478,7 @@ def get_critic_train_schedule(
     """EasyPPO critic mini-batches: re-split this rank's rollout shard into
     ``--critic-num-steps-per-rollout`` optimizer steps.
 
-    Rollout-side memory-critic plans order valid episodes by prompt before DP placement.
+    Rollout-side memory-critic plans shuffle whole episodes before DP placement.
     Otherwise each step takes one slice of a per-rank random permutation of the local samples (the EasyPPO reference shuffles its critic mini-batches per DP rank
     as well), so every step is one mini-batch across the DP group with its own
     gradient clipping and, under --calculate-per-token-loss, its own exact
@@ -508,7 +493,7 @@ def get_critic_train_schedule(
         # Reuse the episode order and optimizer boundaries assigned before DP placement.
         precomputed = _get_precomputed_data_iterator(args, rollout_data)
         if precomputed is None:
-            raise ValueError("Memory critic requires a rollout-computed prompt-group schedule")
+            raise ValueError("Memory critic requires a rollout-computed episode schedule")
         data_iterator, num_microbatches = precomputed
         step_rollouts = get_num_rollouts(args, rollout_data, len(num_microbatches))
         expected_steps = args.critic_num_steps_per_rollout
@@ -529,7 +514,7 @@ def get_critic_train_schedule(
         total_rollouts % num_steps == 0
     ), f"--critic-num-steps-per-rollout {num_steps} does not divide the {total_rollouts} rollouts of this batch"
 
-    step_indices = _shuffled_step_indices(
+    step_indices = shuffled_step_indices(
         len(total_lengths), num_steps, seed=args.seed + rollout_id * dp.size + dp.rank
     )
 

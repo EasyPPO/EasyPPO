@@ -18,6 +18,12 @@ def memory_critic_dp_size(args) -> int:
     return trainer_gpus // tp_size
 
 
+def validate_memory_critic_batch_size(num_episodes: int, critic_steps: int, dp_size: int) -> None:
+    """Check that a full rollout divides into equal episode counts per critic step and DP rank."""
+    if num_episodes % (critic_steps * dp_size):
+        raise ValueError("Memory critic episode count must be divisible by critic steps times trainer DP size")
+
+
 def critic_packing_budget(args) -> int | None:
     limit = getattr(args, "critic_max_tokens_per_gpu", None)
     return args.max_tokens_per_gpu if limit is None else limit

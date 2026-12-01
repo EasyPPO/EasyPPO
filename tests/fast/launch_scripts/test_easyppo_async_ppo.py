@@ -151,7 +151,7 @@ def test_one_step_async_recipe(launcher, monkeypatch, tmp_path, mode, centering)
         {"num_nodes": 1},
         {"rollout_num_gpus": 8},
         {"rollout_gpus_per_engine": 3},
-        {"rollout_batch_size": 17},
+        {"rollout_batch_size": 17, "samples_per_prompt": 12},
         {"over_sampling_batch_size": 15},
         {"samples_per_prompt": 1},
         {"critic_steps_per_rollout": 3},
@@ -311,25 +311,25 @@ def test_cli_eval_sample_override_is_consumed(launcher, monkeypatch):
     assert argv[argv.index("--n-samples-per-eval-prompt") + 1] == "2"
 
 
-def test_episode_batch_divisibility_allows_prompt_groups_to_span_dp_ranks(launcher):
+def test_episode_batch_divisibility_allows_prompt_groups_to_span_steps_and_ranks(launcher):
     args = launcher.ScriptArgs(
         num_nodes=8,
         trainer_num_nodes=4,
-        rollout_batch_size=12,
+        rollout_batch_size=10,
         samples_per_prompt=16,
         critic_steps_per_rollout=4,
     )
     _recipe._validate(args)
     assert args.trainer_num_nodes * args.num_gpus_per_node // args.tensor_model_parallel_size == 8
-    assert args.rollout_batch_size * args.samples_per_prompt == 192
-    assert 192 // args.critic_steps_per_rollout == 48
+    assert args.rollout_batch_size * args.samples_per_prompt == 160
+    assert 160 // args.critic_steps_per_rollout == 40
 
 
 @pytest.mark.parametrize(
     "overrides,message",
     [
         ({"rollout_batch_size": 3, "samples_per_prompt": 3, "critic_steps_per_rollout": 1}, "episode batch"),
-        ({"rollout_batch_size": 4, "samples_per_prompt": 3, "critic_steps_per_rollout": 4}, "equal episode counts"),
+        ({"rollout_batch_size": 4, "samples_per_prompt": 3, "critic_steps_per_rollout": 4}, "episode count.*trainer DP"),
     ],
 )
 def test_nondivisible_episode_batches_still_fail(launcher, overrides, message):
@@ -366,7 +366,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     assert "--colocate" not in args and "--offload-rollout" not in args
     assert "--keep-old-actor" not in args and "--use-rollout-logprobs" in args
     assert "--filter-truncated-in-actor-loss" not in args and "--skip-eval-before-train" not in args
-    expected = {"--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 122880, "--critic-max-tokens-per-gpu": 196608,
+    expected = {"--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 122880, "--critic-max-tokens-per-gpu": 163840,
                 "--global-batch-size": 384, "--rollout-batch-size": 32, "--n-samples-per-prompt": 12,
                 "--async-max-concurrent-samples": 600, "--async-data-buffer-capacity-factor": 4, "--max-weight-staleness": 2,
                 "--terminal-train-workers-per-node": 32, "--terminal-eval-workers-per-node": 4,

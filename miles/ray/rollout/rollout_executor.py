@@ -251,7 +251,9 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             )
             store = object_store.get_instance()
             parallel = self._train_parallel_configs_of_model_id[trainer_model_id]
-            shards, critic_shards = split_full_history_shards(self.args, data, critic_data, spans, parallel)
+            shards, critic_shards = split_full_history_shards(
+                self.args, data, critic_data, spans, parallel, rollout_id=rollout_id
+            )
             data_ref = [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in shards]
             critic_data_ref = [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in critic_shards]
             return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref, critic_data_ref=critic_data_ref)
