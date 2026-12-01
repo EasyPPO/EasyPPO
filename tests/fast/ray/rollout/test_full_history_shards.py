@@ -257,3 +257,30 @@ def test_align_step_partition_bins_prevents_partial_batch_overflow():
     min_rows = min(len(p) for p in aligned)
     for p in aligned:
         assert len(first_fit_decreasing_pack([lengths[e] for e in p], budget)) <= min_rows
+
+
+def test_pack_rows_under_budget_recovers_from_ffd_suboptimality():
+    from miles.ray.rollout.train_data_conversion import _pack_rows_under_budget
+    from miles.utils.seqlen_balancing import first_fit_decreasing_pack
+
+    budget = 100
+    lengths = [52, 30, 28, 25, 25, 20, 20]
+    assert len(first_fit_decreasing_pack(lengths, budget)) == 3
+    bins = _pack_rows_under_budget(lengths, budget, target_bins=2)
+    assert len(bins) == 2
+    assert sorted(i for group in bins for i in group) == list(range(len(lengths)))
+    assert all(sum(lengths[i] for i in group) <= budget for group in bins)
+
+
+def test_align_actor_step_partitions_fixes_segment_count_imbalance():
+    from miles.ray.rollout.train_data_conversion import _align_actor_step_partitions, _pack_rows_under_budget
+
+    # Rank 0 has 4 single-segment episodes (4 actor rows); Rank 1 has 4 heavy 6-segment episodes (24 actor rows, 6 bins).
+    siblings = [[i] for i in range(4)] + [list(range(4 + 6 * j, 4 + 6 * (j + 1))) for j in range(4)]
+    actor_lengths = [10] * 4 + [25] * 24
+    critic_lengths = [40] * 4 + [150] * 4
+    step_partitions = [[[0, 1, 2, 3], [4, 5, 6, 7]]]
+    aligned = _align_actor_step_partitions(step_partitions, siblings, actor_lengths, 100, critic_lengths, 200)
+    rows = [[actor_lengths[i] for ep in aligned[0][r] for i in siblings[ep]] for r in range(2)]
+    bins = [len(_pack_rows_under_budget(r, 100)) for r in rows]
+    assert max(bins) <= min(len(r) for r in rows)

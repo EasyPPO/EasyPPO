@@ -533,6 +533,9 @@ def split_full_history_shards(
         )
         for step in episode_steps
     ]
+    step_partitions = _align_actor_step_partitions(
+        step_partitions, siblings, actor_lengths, budget, episode_lengths, critic_budget
+    )
     partitions = [[episode for step in step_partitions for episode in step[rank]] for rank in range(dp_size)]
     actor_partitions = [[i for episode in part for i in siblings[episode]] for part in partitions]
     critic_partitions = [[i for episode in part for i in critic_rows[episode]] for part in partitions]
@@ -595,6 +598,12 @@ def _pack_shard_steps(shards, partitions, episode_rows, step_counts, budget, *, 
                     bins = episode_bins
             plans.append((first, lengths, bins))
 
+        min_rows = min(len(lengths) for _, lengths, _ in plans)
+        if any(len(bins) > min_rows for _, _, bins in plans):
+            plans = [
+                (first, lengths, _pack_rows_under_budget(lengths, budget, target_bins=min_rows) if len(bins) > min_rows else bins)
+                for first, lengths, bins in plans
+            ]
         count = max(len(bins) for _, _, bins in plans)
         for shard, (first, lengths, bins) in zip(shards, plans, strict=True):
             if len(lengths) < count:
@@ -657,6 +666,78 @@ def _memory_critic_episode_steps(args, data, critic_steps, episode_rows, short_b
     return minibatches
 
 
+def _best_fit_decreasing_pack(lengths: list[int], budget: int) -> list[list[int]]:
+    bins: list[list[int]] = []
+    loads: list[int] = []
+    for idx in sorted(range(len(lengths)), key=lambda i: lengths[i], reverse=True):
+        length = lengths[idx]
+        best_bin = -1
+        best_rem = budget + 1
+        for b, load in enumerate(loads):
+            rem = budget - (load + length)
+            if 0 <= rem < best_rem:
+                best_rem = rem
+                best_bin = b
+        if best_bin >= 0:
+            bins[best_bin].append(idx)
+            loads[best_bin] += length
+        else:
+            bins.append([idx])
+            loads.append(length)
+    return bins
+
+
+def _exact_pack_at_most(lengths: list[int], budget: int, max_bins: int) -> list[list[int]] | None:
+    if max_bins <= 0 or sum(lengths) > max_bins * budget:
+        return None
+    order = sorted(range(len(lengths)), key=lambda i: lengths[i], reverse=True)
+    if lengths[order[0]] > budget:
+        return None
+    loads = [0] * max_bins
+    bins: list[list[int]] = [[] for _ in range(max_bins)]
+    suffix = [0] * (len(order) + 1)
+    for k in range(len(order) - 1, -1, -1):
+        suffix[k] = suffix[k + 1] + lengths[order[k]]
+
+    def dfs(pos: int) -> bool:
+        if pos == len(order):
+            return True
+        idx = order[pos]
+        length = lengths[idx]
+        seen: set[int] = set()
+        for b in range(max_bins):
+            load = loads[b]
+            if load + length > budget or load in seen:
+                continue
+            seen.add(load)
+            loads[b] = load + length
+            bins[b].append(idx)
+            if dfs(pos + 1):
+                return True
+            bins[b].pop()
+            loads[b] = load
+            if load == 0:
+                break
+        return False
+
+    if dfs(0):
+        return [group for group in bins if group]
+    return None
+
+
+def _pack_rows_under_budget(lengths: list[int], budget: int, target_bins: int | None = None) -> list[list[int]]:
+    bins = first_fit_decreasing_pack(lengths, budget)
+    if target_bins is not None and len(bins) > target_bins:
+        bfd = _best_fit_decreasing_pack(lengths, budget)
+        if len(bfd) < len(bins):
+            bins = bfd
+        if len(bins) > target_bins and len(lengths) <= 16:
+            exact = _exact_pack_at_most(lengths, budget, target_bins)
+            if exact is not None:
+                bins = exact
+    return bins
+
+
 def _align_step_partition_bins(
     parts: list[list[int]], lengths: list[int], budget: int
 ) -> list[list[int]]:
@@ -669,11 +750,9 @@ def _align_step_partition_bins(
     def bin_count(part: list[int]) -> int:
         if not part:
             return 0
-        return min(len(part), len(first_fit_decreasing_pack([lengths[e] for e in part], budget)))
+        return min(len(part), len(_pack_rows_under_budget([lengths[e] for e in part], budget, target_bins=min_rows)))
 
     counts = [bin_count(part) for part in parts]
-    # Swapping a large episode from an overflowing rank (> min_rows bins) with a short episode
-    # from another rank lets the overflowing rank pack two episodes into one bin.
     for _ in range(sum(len(p) for p in parts)):
         if max(counts) <= min_rows:
             break
@@ -693,7 +772,11 @@ def _align_step_partition_bins(
             if max(new_over, new_other) < counts[over] or (
                 new_over < counts[over] and new_other <= min_rows
             ):
-                key = (max(new_over, new_other), new_over, abs(sum(lengths[e] for e in cand_over) - sum(lengths[e] for e in cand_other)))
+                key = (
+                    max(new_over, new_other),
+                    new_over,
+                    abs(sum(lengths[e] for e in cand_over) - sum(lengths[e] for e in cand_other)),
+                )
                 if best is None or key < best[0]:
                     best = (key, other, cand_over, cand_other, new_over, new_other)
         if best is None:
@@ -702,6 +785,62 @@ def _align_step_partition_bins(
         parts[over], parts[other] = cand_over, cand_other
         counts[over], counts[other] = new_over, new_other
     return parts
+
+
+def _align_actor_step_partitions(
+    step_partitions: list[list[list[int]]],
+    siblings: list[list[int]],
+    actor_lengths: list[int],
+    actor_budget: int,
+    critic_lengths: list[int],
+    critic_budget: int,
+) -> list[list[list[int]]]:
+    """Swap episodes within a critic step if uneven compaction makes actor bins exceed a rank's actor rows."""
+    dp_size = len(step_partitions[0]) if step_partitions else 0
+    if dp_size <= 1:
+        return step_partitions
+    step_partitions = [[list(rank) for rank in step] for step in step_partitions]
+
+    def actor_stats(rank: int) -> tuple[int, int]:
+        rows = [actor_lengths[i] for step in step_partitions for ep in step[rank] for i in siblings[ep]]
+        return len(rows), len(_pack_rows_under_budget(rows, actor_budget))
+
+    def critic_ok(step: list[list[int]], r1: int, r2: int) -> bool:
+        min_r = min(len(p) for p in step)
+        for r in (r1, r2):
+            c_lens = [critic_lengths[e] for e in step[r]]
+            if len(_pack_rows_under_budget(c_lens, critic_budget, target_bins=min_r)) > min_r:
+                return False
+        return True
+
+    for _ in range(sum(len(p) for step in step_partitions for p in step)):
+        stats = [actor_stats(r) for r in range(dp_size)]
+        min_rows = min(rows for rows, _ in stats)
+        max_bins = max(bins for _, bins in stats)
+        if max_bins <= min_rows:
+            break
+        starved = min(range(dp_size), key=lambda r: stats[r][0])
+        over = max(range(dp_size), key=lambda r: (stats[r][1], stats[r][0]))
+        if starved == over:
+            break
+        improved = False
+        for step in step_partitions:
+            if not step[over] or not step[starved]:
+                continue
+            src_idx = max(range(len(step[over])), key=lambda i: len(siblings[step[over][i]]))
+            dst_idx = min(range(len(step[starved])), key=lambda i: len(siblings[step[starved][i]]))
+            if len(siblings[step[over][src_idx]]) <= len(siblings[step[starved][dst_idx]]):
+                continue
+            step[over][src_idx], step[starved][dst_idx] = step[starved][dst_idx], step[over][src_idx]
+            new_stats = [actor_stats(r) for r in range(dp_size)]
+            new_gap = max(b for _, b in new_stats) - min(n for n, _ in new_stats)
+            if critic_ok(step, over, starved) and new_gap < (max_bins - min_rows):
+                improved = True
+                break
+            step[over][src_idx], step[starved][dst_idx] = step[starved][dst_idx], step[over][src_idx]
+        if not improved:
+            break
+    return step_partitions
 
 
 def _full_history_episode_partitions(args, lengths, episodes, dp_size) -> list[list[int]]:
