@@ -241,6 +241,33 @@ class TestStalenessFiltering:
         assert under_test.unused == [(stale, UnusedReason.STALE)]
         assert under_test.buffer.get_metrics()["rollout/fully_async/stale_groups_filtered"] == 1
 
+    async def test_partial_train_step_waits_for_fresh_groups_after_a_stale_drop(self) -> None:
+        under_test = _make_buffer(
+            allow_partial_train_step=True,
+            critic_context_mode="full_detach",
+            max_tokens_per_gpu=None,
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=1,
+            tensor_model_parallel_size=1,
+            max_weight_staleness=0,
+            rollout_batch_size=2,
+        )
+        stale = _make_finished_group(1, weight_version=9)
+        fresh = _make_finished_group(2, weight_version=10)
+        await _put(under_test.buffer, stale)
+        await _put(under_test.buffer, fresh)
+
+        waiting = asyncio.create_task(under_test.buffer.get(num_groups=2, current_version=10))
+        await _settle()
+        assert under_test.unused == [(stale, UnusedReason.STALE)]
+        assert not waiting.done()
+        assert [entry.group for entry in under_test.buffer.state_dict()] == [fresh]
+
+        replacement = _make_finished_group(3, weight_version=10)
+        await _put(under_test.buffer, replacement)
+        entries = await asyncio.wait_for(waiting, timeout=1)
+        assert [entry.group for entry in entries] == [fresh, replacement]
+
     async def test_a_group_dropped_for_staleness_is_left_out_of_the_consumed_staleness_metrics(self) -> None:
         """A recycled group was never consumed, so counting it skews the staleness the trainer trained on."""
         under_test = _make_buffer(max_weight_staleness=2)
@@ -539,13 +566,23 @@ class TestPutTimeFilters:
         assert under_test.unused == []
         assert under_test.buffer.get_metrics()["rollout/fully_async/queue_size"] == 0
 
-    async def test_empty_infrastructure_group_is_skipped_while_consumer_waits(self, monkeypatch):
-        under_test = _make_buffer(async_data_buffer_capacity_factor=1.0)
+    @pytest.mark.parametrize("allow_partial_train_step", [False, True])
+    async def test_empty_infrastructure_group_is_skipped_while_consumer_waits(self, allow_partial_train_step):
+        under_test = _make_buffer(
+            async_data_buffer_capacity_factor=1.0,
+            allow_partial_train_step=allow_partial_train_step,
+            critic_context_mode="full_detach",
+            max_tokens_per_gpu=None,
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=1,
+            tensor_model_parallel_size=1,
+        )
         waiting = asyncio.create_task(_get_one(under_test.buffer))
         failed = _make_finished_group(1, status=Sample.Status.ABORTED)
         for draw in failed:
             draw.metadata["terminal_infra_failure_type"] = "ImageBuildError"
         await _put(under_test.buffer, failed)
+        assert under_test.buffer.state_dict() == []
         await _settle()
         assert not waiting.done()
         valid = _make_finished_group(2)
@@ -647,39 +684,67 @@ class TestCheckpointQueueOrder:
         assert caplog.text.count("not checkpointed") == 2
 
 
-async def test_filtered_batch_below_dp_minimum_is_skipped_as_a_unit(monkeypatch):
+async def test_filtered_batch_below_dp_minimum_is_skipped_as_a_unit():
     buffer = _make_buffer(critic_context_mode="full_detach", critic_max_tokens_per_gpu=8,
-                          allow_partial_train_step=True, actor_num_nodes=1, actor_num_gpus_per_node=2,
-                          tensor_model_parallel_size=1, max_weight_staleness=2).buffer
-    groups = [_make_finished_group(i, weight_version=version) for i, version in enumerate([2, 5, 5, 5])]
+                          allow_partial_train_step=True, actor_num_nodes=1, actor_num_gpus_per_node=4,
+                          tensor_model_parallel_size=1).buffer
+    groups = [_make_finished_group(i) for i in range(4)]
+    groups[0][0].critic_segments = [{"tokens": range(9)}]
     groups[1][0].metadata["terminal_infra_failure_type"] = "ImageBuildError"
     groups[1][0].status = Sample.Status.ABORTED
     for group in groups:
-        for row in group:
-            row.critic_segments = [{"tokens": [1]}]
         await _put(buffer, group)
-    entries = await asyncio.wait_for(buffer.get(num_groups=2, current_version=5), timeout=1)
+    entries = await asyncio.wait_for(buffer.get(num_groups=2), timeout=1)
     assert [entry.group for entry in entries] == groups[2:]
 
 
 @pytest.mark.parametrize("restored", [False, True])
-async def test_short_batch_keeps_next_prompt_intact(monkeypatch, restored):
+async def test_short_batch_keeps_next_prompt_intact(restored):
     options = dict(critic_context_mode="full_detach", critic_max_tokens_per_gpu=8, allow_partial_train_step=True,
                    actor_num_nodes=1, actor_num_gpus_per_node=1, tensor_model_parallel_size=1)
     buffer = _make_buffer(**options).buffer
-    groups = [_make_finished_group(i) for i in range(3)]
-    for group, lengths in zip(groups, [(9, 9), (8, 9), (8, 8)], strict=True):
+    groups = [_make_finished_group(i) for i in range(4)]
+    for group, lengths in zip(groups, [(9, 9), (8, 9), (8, 8), (8, 8)], strict=True):
         for row, length in zip(group, lengths, strict=True):
             row.critic_segments = [{"tokens": range(length)}]
-        await _put(buffer, group)
     if restored:
-        state = buffer.state_dict()
-        buffer = _make_buffer(**options).buffer
-        buffer.load_state_dict(state)
+        buffer.load_state_dict([DataBufferInput(prompt_group=group, group=group) for group in groups])
+    else:
+        for group in groups:
+            await _put(buffer, group)
+    assert buffer.get_metrics()["rollout/fully_async/queue_size"] == 3
     short = await asyncio.wait_for(buffer.get(num_groups=2), timeout=1)
-    assert [entry.group for entry in short] == [[groups[1][0]]]
+    assert [entry.group for entry in short] == [[groups[1][0]], groups[2]]
     following = await asyncio.wait_for(buffer.get(num_groups=1), timeout=1)
-    assert following[0].group == groups[2]
+    assert following[0].group == groups[3]
+
+
+@pytest.mark.parametrize("mode", ["shared", "full_detach"])
+async def test_empty_input_and_legacy_placeholder_are_dropped_without_a_packing_limit(mode):
+    buffer = _make_buffer(
+        critic_context_mode=mode, max_tokens_per_gpu=None, allow_partial_train_step=True,
+        actor_num_nodes=1, actor_num_gpus_per_node=1, tensor_model_parallel_size=1,
+    ).buffer
+    await _put(buffer, [])
+    assert buffer.state_dict() == []
+
+    buffer.load_state_dict([DataBufferInput([], [], partial=True)])
+    assert buffer.state_dict() == []
+
+
+async def test_fully_oversized_replay_leaves_queued_groups_intact():
+    buffer = _make_buffer(
+        critic_context_mode="full_detach", critic_max_tokens_per_gpu=8, allow_partial_train_step=True,
+        actor_num_nodes=1, actor_num_gpus_per_node=1, tensor_model_parallel_size=1,
+    ).buffer
+    fresh = _make_finished_group(2)
+    await _put(buffer, fresh)
+    oversized = _make_finished_group(1)
+    for row in oversized:
+        row.critic_segments = [{"tokens": range(9)}]
+
+    assert buffer.requeue_oversized_replay(oversized)
+    assert [entry.group for entry in buffer.state_dict().entries] == [fresh]
 
 
 @pytest.mark.parametrize("restored", [False, True])

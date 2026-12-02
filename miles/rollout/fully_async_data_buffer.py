@@ -88,7 +88,7 @@ class DataBufferConstructorInput:
 class DataBufferInput:
     prompt_group: list[Sample]  # resubmittable, for recycling
     group: Group  # finished samples
-    partial: bool = False  # filtered groups can have zero surviving draws
+    partial: bool = False  # only a subset of the original draws remains
 
 
 MULTI_POLICY_CHECKPOINT_UNSUPPORTED = "multi-policy rollout state is not checkpointed"
@@ -204,10 +204,7 @@ class DefaultDataBuffer(DataBuffer):
 
     async def put(self, input: DataBufferInput) -> None:
         if not self._keep_fitting_critic_draws(input) or not self._preput_filter(input):
-            if not self._allow_short_batch:
-                return
-            # A rejected prompt still occupies its place in this rollout.
-            input = DataBufferInput([], [], partial=True)
+            return
 
         async with self._cond:
             while self._batch_ready(self._capacity):
@@ -216,6 +213,8 @@ class DefaultDataBuffer(DataBuffer):
             self._cond.notify_all()
 
     def _keep_fitting_critic_draws(self, entry: DataBufferInput) -> bool:
+        if not entry.group:
+            return False
         mode = getattr(self._args, "critic_context_mode", "shared")
         if mode not in ("full_detach", "actor-summary", "full_history"):
             return True
@@ -366,7 +365,7 @@ class DefaultDataBuffer(DataBuffer):
                             )
                         break
                     remaining -= len(entry.group)
-            entries = [entry for entry in self._buffer[:count] if entry.group]
+            entries = self._buffer[:count]
             del self._buffer[:count]
             self._cond.notify_all()  # wake producers blocked on a full buffer
             for entry in entries:
@@ -389,8 +388,6 @@ class DefaultDataBuffer(DataBuffer):
                 logger.info(f"Filtered stale group ({staleness=} > max={limit})")
                 self._metric_stale_groups += 1
                 self._unused_handler_fn(entry.prompt_group, UnusedReason.STALE)
-                if self._allow_short_batch:
-                    kept.append(DataBufferInput([], [], partial=True))
 
         if dropped:
             self._buffer = kept
@@ -450,7 +447,7 @@ class DefaultDataBuffer(DataBuffer):
             self._critic_overlength_drops = state.overlength_total
             self._metric_critic_overlength_drops = state.overlength_since_metrics
             state = state.entries
-        self._buffer = [entry for entry in state if self._keep_fitting_critic_draws(entry) or self._allow_short_batch]
+        self._buffer = [entry for entry in state if self._keep_fitting_critic_draws(entry)]
 
     def requeue_oversized_replay(self, samples: list[Sample]) -> bool:
         """Salvage healthy draws from a prefetched batch captured before packing on an older run."""
@@ -478,7 +475,7 @@ class DefaultDataBuffer(DataBuffer):
             return False
         for entry in entries:
             entry.partial = len(entry.group) != self._args.n_samples_per_prompt
-        self._buffer[:0] = [entry for entry in entries if entry.group or self._allow_short_batch]
+        self._buffer[:0] = [entry for entry in entries if entry.group]
         return True
 
     def get_metrics(self, trainer_model_id: str | None = None) -> dict[str, float]:
