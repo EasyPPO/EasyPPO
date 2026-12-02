@@ -113,7 +113,11 @@ def finalize_checkpoint(args, rollout_id: int, max_keep: int) -> None:
         and _checkpoint_exists(args, int(path.name[5:]))
         and int(path.name[5:]) <= rollout_id
     )
+    critic_warmup_end = (getattr(args, "num_critic_only_steps", 0) or 0) - 1
+    pinned = {critic_warmup_end} if critic_warmup_end >= 0 else set()
     for previous in complete[:-max_keep]:
+        if previous in pinned:
+            continue
         for root in roots:
             path = root / f"iter_{previous:07d}"
             if not path.is_symlink():

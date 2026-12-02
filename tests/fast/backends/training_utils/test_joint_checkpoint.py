@@ -338,3 +338,24 @@ async def test_interrupted_atomic_rollout_save_preserves_last_joint_checkpoint(t
     joint.recover_checkpoint(args)
     await _executor(args).load(4)
     assert Path(args.save, joint.PPO_CHECKPOINT_TRACKER).read_text().strip() == "4"
+
+
+async def test_finalize_checkpoint_preserves_critic_warmup_end_checkpoint(tmp_path):
+    args = _args(tmp_path)
+    args.num_critic_only_steps = 30
+    joint.recover_checkpoint(args)
+    executor = _executor(args)
+    for rollout_id in (24, 29, 34, 39, 44):
+        await executor.save(rollout_id)
+        _model(args.save, rollout_id)
+        _model(args.critic_save, rollout_id)
+        joint.finalize_checkpoint(args, rollout_id, max_keep=3)
+
+    for root in (args.save, args.critic_save):
+        assert sorted(path.name for path in Path(root).glob("iter_*")) == [
+            "iter_0000029",
+            "iter_0000034",
+            "iter_0000039",
+            "iter_0000044",
+        ]
+    assert sorted(path.name for path in Path(args.save, "rollout").iterdir()) == ["29", "34", "39", "44"]
