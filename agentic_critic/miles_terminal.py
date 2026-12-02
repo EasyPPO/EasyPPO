@@ -308,6 +308,7 @@ async def _generate(input):
         args=args,
         evaluation=input.evaluation,
         state=input.state,
+        episode_budget_notices=not input.evaluation,
         task_path=task_path,
         task_metadata=metadata,
         trials_dir=Path(getattr(input.state, "terminal_trial_root", args.terminal_trials_dir)),

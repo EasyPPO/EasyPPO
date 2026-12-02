@@ -66,7 +66,7 @@ class _TerminusXMLParser(TerminusXMLPlainParser):
 
 
 class MilesTerminalLLM(BaseLLM):
-    def bind(self, tokenizer, decode, config):
+    def bind(self, tokenizer, decode, config, *, episode_budget_notices: bool = True):
         # Record the complete sampled turn before Harbor handles a length stop.
         self.session = _TerminusSession(
             tokenizer=tokenizer, decode=decode, execute=None, config=replace(config, continue_on_length=True)
@@ -82,6 +82,7 @@ class MilesTerminalLLM(BaseLLM):
         self.session._eos_token_ids |= self._stop_ids
         self._last_request = None
         self._prepared_request = None
+        self._episode_budget_notices = episode_budget_notices
         self._episode_budget_warned_at: set[int] = set()
 
     def get_model_context_limit(self):
@@ -111,20 +112,17 @@ class MilesTerminalLLM(BaseLLM):
         return decode(ids).strip(), reasoning
 
     def _episode_budget_notice(self, prompt: str, used: int, budget: int) -> str:
-        # Mirror TorchTitan checked-style notices at 50% and 80% of total episode
-        # generation budget (across all segments and summaries), with per-turn status lines.
-        if budget <= 0 or 2 * used < budget:
+        if not self._episode_budget_notices or budget <= 0 or used <= 0:
             return ""
         if prompt.strip() == "Are you sure you want to mark the task as complete?":
             return ""
-        pct = min(100, round(100 * used / budget))
         left = max(0, budget - used)
-        due = {50}
-        if 5 * used >= 4 * budget:
-            due.add(80)
-        warn = not due <= self._episode_budget_warned_at
-        self._episode_budget_warned_at.update(due)
-        if warn:
+        due = {threshold for threshold in (24 * 1024, 8 * 1024) if left <= threshold}
+        if not due:
+            return ""
+        pct = min(100, round(100 * used / budget))
+        if due - self._episode_budget_warned_at:
+            self._episode_budget_warned_at.update(due)
             return (
                 f"[Harness notice, not terminal output] WARNING: You have used {pct}% of your "
                 f"episode generation budget ({used:,} of {budget:,} generated tokens across all "
@@ -190,8 +188,8 @@ class MilesTerminus2(Terminus2):
     def _init_llm(self, **kwargs):
         return MilesTerminalLLM()
 
-    def bind(self, *, tokenizer, decode, config):
-        self._llm.bind(tokenizer, decode, config)
+    def bind(self, *, tokenizer, decode, config, episode_budget_notices: bool = True):
+        self._llm.bind(tokenizer, decode, config, episode_budget_notices=episode_budget_notices)
         if type(self._parser) is TerminusXMLPlainParser:
             self._parser = _TerminusXMLParser()
         self.trace = self._llm.session.trace

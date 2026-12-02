@@ -118,6 +118,7 @@ async def run_trial(
     tokenizer,
     decode,
     config,
+    episode_budget_notices: bool = True,
     task_metadata: dict | None = None,
     memory_mb: int | None = None,
     docker_compose: tuple[str, ...] = (),
@@ -212,7 +213,12 @@ async def run_trial(
             exc.add_note(_MODEL_ERROR_NOTE)
             raise
 
-    trial.agent.bind(tokenizer=tokenizer, decode=model_decode if environment == "modal" else decode, config=config)
+    trial.agent.bind(
+        tokenizer=tokenizer,
+        decode=model_decode if environment == "modal" else decode,
+        config=config,
+        **({"episode_budget_notices": episode_budget_notices} if terminus else {}),
+    )
     if agent_protocol == "fcs-submit":
         trial.agent.bind_judge(
             verifier_env=trial.task.config.verifier.env,

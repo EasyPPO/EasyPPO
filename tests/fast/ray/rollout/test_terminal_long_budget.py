@@ -80,14 +80,86 @@ async def test_cumulative_budget_and_training_pack_include_different_tokens(monk
         assert shipped == [tokens[-length:] for tokens, length in zip(actor["tokens"], actor["response_lengths"], strict=True)]
 
 
+def test_terminus_episode_budget_thresholds():
+    from agentic_critic.harbor_terminus import MilesTerminalLLM
+
+    llm = MilesTerminalLLM()
+    llm.bind(Tokenizer(), None, TerminalConfig(), episode_budget_notices=True)
+    notice = llm._episode_budget_notice
+    budget = 102_400
+    confirmation = "Are you sure you want to mark the task as complete?"
+    warning = "[Harness notice, not terminal output] WARNING:"
+    status = "[Harness notice, not terminal output] [Episode budget:"
+
+    assert notice("obs", used=1, budget=0) == ""
+    assert notice("obs", used=0, budget=8_192) == ""
+    assert notice("obs", budget - 24_577, budget) == ""
+    assert notice(confirmation, budget - 24_576, budget) == ""
+    assert notice("obs", budget - 24_576, budget).startswith(warning)
+    assert notice("obs", budget - 24_575, budget).startswith(status)
+    assert notice("obs", budget - 8_193, budget).startswith(status)
+    assert notice("obs", budget - 8_192, budget).startswith(warning)
+    assert notice("obs", budget + 1, budget).endswith("about 0 tokens remain]")
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+async def test_terminus_rollout_budget_notices(monkeypatch, tmp_path, evaluation):
+    from types import SimpleNamespace
+
+    from harbor.llms.chat import Chat
+    from harbor.trial.trial import Trial
+
+    from agentic_critic import miles_terminal
+    from tests.agentic_critic.test_miles_terminal import args_for
+    from tests.agentic_critic.test_terminal_data import make_task
+
+    async def decode(prompt, limit):
+        return completion("ok")
+
+    async def run(trial):
+        llm = trial.agent._llm
+        llm.session.decode = decode
+        chat = Chat(llm)
+        for observation in ("task", "first observation", "next observation"):
+            await chat.chat(observation)
+        return SimpleNamespace(exception_info=None, verifier_result=None)
+
+    monkeypatch.setattr(Trial, "run", run)
+    task = make_task(tmp_path)
+    args = args_for(tmp_path)
+    args.terminal_agent_protocol = "terminus-2"
+    args.terminal_trials_dir = str(tmp_path / "trials")
+    args.terminal_max_total_tokens = 8_192
+    tokenizer = Tokenizer()
+    result = await miles_terminal.generate(
+        SimpleNamespace(
+            args=args,
+            evaluation=evaluation,
+            sample=Sample(index=0, metadata={"task_path": task.name}),
+            state=SimpleNamespace(tokenizer=tokenizer),
+            sampling_params={},
+        )
+    )
+    history = tokenizer.decode(result.samples[-1].tokens)
+    assert "next observation" in history
+    label = "[Harness notice, not terminal output]"
+    if evaluation:
+        assert label not in history
+    else:
+        assert f"first observation\n\n{label} WARNING:" in history
+        assert f"next observation\n\n{label} [Episode budget:" in history
+        assert history.count(label) == 2
+
+
 async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
     from agentic_critic.harbor_terminus import MilesTerminus2
 
     action_text = "<response><commands></commands></response>"
     summary_text = ("private reasoning</think><response><analysis>ETL progress</analysis>"
                     "<plan>Verify the files</plan><commands></commands></response><|im_end|>")
-    halfway = sum(len(completion(text).tokens) for text in (action_text, summary_text))
-    config = TerminalConfig(max_context_tokens=63488, compact_threshold=12000, max_new_tokens=16384, max_total_tokens=2 * halfway)
+    used_after_summary = sum(len(completion(text).tokens) for text in (action_text, summary_text))
+    budget = used_after_summary + 24_576
+    config = TerminalConfig(max_context_tokens=63488, compact_threshold=12000, max_new_tokens=16384, max_total_tokens=budget)
     agent = MilesTerminus2(logs_dir=tmp_path, model_name="Qwen/Qwen3.5-9B", parser_name="xml", enable_summarize=False, record_terminal_session=False)
     tokenizer = Tokenizer()
 
@@ -112,9 +184,8 @@ async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
     assert all(actor_spans)
     assert sum(map(sum, [s.loss_mask for s in agent.trace.segments])) == agent.trace.generated_tokens
 
-
     assert all("[Harness notice, not terminal output]" not in prompt for prompt in prompts[:2])
-    assert f"({halfway:,} of {2 * halfway:,} generated tokens" in prompts[2]
+    assert f"({used_after_summary:,} of {budget:,} generated tokens" in prompts[2]
     assert "A submission that fails the tests scores the same as running out" in prompts[2]
     assert "ETL progress" in prompts[2] and "Verify the files" in prompts[2]
     assert "private reasoning" not in prompts[2] and "<|im_end|>" not in prompts[2]
