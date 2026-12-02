@@ -44,6 +44,28 @@ def test_append_waits_while_reload_removes_directory(mount):
     assert path.read_text() == '{"step":1}\n'
 
 
+def test_trial_archive_keeps_shared_access_until_atomic_publication(mount, monkeypatch):
+    import fcntl
+    import os
+    from agentic_critic.trial_archive import _write_shard
+
+    target = mount / "trials.tar.zst"
+    staging = mount.parent / "trial"
+    staging.mkdir()
+    (staging / "result").write_text("done")
+    replace = os.replace
+
+    def publish(source, destination):
+        with (mount.parent / "access.lock").open("a") as fd, pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", publish)
+    _write_shard(target, [staging])
+    with volume_access(exclusive=True):
+        assert target.is_file() and not staging.exists()
+
+
 async def test_cancelling_a_waiter_never_leaves_a_lock_behind(mount):
     async def read():
         async with async_volume_access(mount / "weights"):

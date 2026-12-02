@@ -67,10 +67,8 @@ class DetachedMemoryDotProductAttention(QwenCausalDotProductAttention):
         def attend(own_query, own_key, own_value):
             # Contiguous token slices can retain nonzero storage offsets. TE's
             # contiguous() fallback leaves those views unchanged and rejects them.
-            own_query, own_key, own_value = (
-                tensor.clone(memory_format=torch.contiguous_format) if tensor.storage_offset() else tensor
-                for tensor in (own_query, own_key, own_value)
-            )
+            if own_query.storage_offset():
+                own_query = own_query.clone(memory_format=torch.contiguous_format)
             output = native_forward(
                 own_query.unsqueeze(1),
                 own_key.unsqueeze(1),

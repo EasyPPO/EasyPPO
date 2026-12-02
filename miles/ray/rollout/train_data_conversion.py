@@ -612,9 +612,9 @@ def _pack_shard_steps(shards, partitions, episode_rows, step_counts, budget, *, 
             ]
         count = max(len(bins) for _, _, bins in plans)
         for shard, (first, lengths, bins) in zip(shards, plans, strict=True):
-            if len(lengths) < count:
-                raise ValueError("Cannot align packed microbatches across DP ranks under the token budget")
             expand_bins_by_splitting(bins, count, lengths)
+            # Empty slots participate in model execution but own no rollout rows.
+            bins.extend([] for _ in range(count - len(bins)))
             shard["micro_batch_indices"].extend([[first + i for i in group] for group in bins])
             shard["num_microbatches"].append(count)
             shard["num_rollouts"].append(sum(rank_counts))

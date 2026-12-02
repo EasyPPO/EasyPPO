@@ -416,7 +416,7 @@ class DataIterator:
             rollout_data: Dict of per-sample fields for the local step.
             micro_batch_size: Fixed contiguous slice size when not using dynamic scheduling.
             micro_batch_indices: Explicit indices per micro-batch when using dynamic balancing.
-                Must be mutually exclusive with `micro_batch_size`.
+                An empty group is a zero-loss execution slot. Mutually exclusive with `micro_batch_size`.
         """
         self.rollout_data = rollout_data
         self.micro_batch_size = micro_batch_size
@@ -424,7 +424,7 @@ class DataIterator:
         assert micro_batch_size is None or micro_batch_indices is None
         self.offset = 0
 
-    def get_next(self, keys: Sequence[str]) -> dict[str, list[object] | None]:
+    def get_next(self, keys: Sequence[str]) -> dict[str, list[object] | bool | None]:
         """Return the next micro-batch for the requested keys.
 
         - If `micro_batch_indices` is provided, selects rows according to the current
@@ -434,14 +434,17 @@ class DataIterator:
 
         Returns a dict mapping each key to a list subset (or None if absent).
         """
+        indices = self.micro_batch_indices[self.offset] if self.micro_batch_indices is not None else None
+        if indices is not None and len(indices) == 0:
+            self.offset += 1
+            return self._padding_batch(keys)
         batch = {}
         for key in keys:
             vals = self.rollout_data.get(key, None)
             if vals is None:
                 batch[key] = None
             else:
-                if self.micro_batch_indices is not None:
-                    indices = self.micro_batch_indices[self.offset]
+                if indices is not None:
                     batch[key] = [vals[i] for i in indices]
                 else:
                     assert self.offset + self.micro_batch_size <= len(
@@ -453,6 +456,28 @@ class DataIterator:
             self.offset += 1
         else:
             self.offset += self.micro_batch_size
+        return batch
+
+    def _padding_batch(self, keys: Sequence[str]) -> dict:
+        """One prompt token, no response or targets. Never append it to rollout_data."""
+        data = self.rollout_data
+        fields = {
+            "tokens": [data["tokens"][0][:1]],
+            "total_lengths": [1],
+            "response_lengths": [0],
+            "loss_masks": [data["loss_masks"][0][:0]],
+            "critic_segment_lengths": [[1]],
+        }
+        if "max_seq_lens" in data:
+            fields["max_seq_lens"] = data["max_seq_lens"][:1]
+        if "witness_ids" in keys and "witness_ids" in data:
+            fields["witness_ids"] = [data["witness_ids"][0].new_zeros(1)]
+        # Replay queues expect (number of tokens - 1) rows for every forward.
+        for key in ("rollout_routed_experts", "rollout_indexer_topk"):
+            if key in keys and key in data:
+                fields[key] = [data[key][0][:0]]
+        batch = {key: fields.get(key, [] if key in data else None) for key in keys}
+        batch["is_padding_microbatch"] = True
         return batch
 
     def reset(self) -> "DataIterator":

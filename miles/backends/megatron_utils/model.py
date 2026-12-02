@@ -6,7 +6,7 @@ import logging
 import math
 from argparse import Namespace
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -55,6 +55,7 @@ from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.tracking_utils.structured_log import log_structured
 from miles.utils.types import SampleLineage
+from miles.utils.volume_io import volume_access
 
 from ...utils.misc import filter_keys
 from ..training_utils.parallel import get_parallel_state
@@ -350,7 +351,6 @@ def forward_only(
         packed_seq_params = get_packed_seq_params(batch, args)
         total_lengths = batch["total_lengths"]
         response_lengths = batch["response_lengths"]
-        rollout_sampling_mask = get_rollout_sampling_masks(batch) if use_rollout_sampling_mask else None
 
         if "adapter_token_counts" in batch:
             from megatron.bridge.peft.multi_lora_layers import set_tokens_per_adapter_slot
@@ -369,6 +369,9 @@ def forward_only(
             fp32_output=fp32_output,
         )
 
+        if batch.get("is_padding_microbatch"):
+            return output_tensor, lambda _output, non_loss_data=True: {}
+
         callback_kwargs = dict(
             args=args,
             unconcat_tokens=unconcat_tokens,
@@ -378,7 +381,7 @@ def forward_only(
             max_seq_lens=batch.get("max_seq_lens", None),
         )
         if use_rollout_sampling_mask:
-            callback_kwargs["rollout_sampling_mask"] = rollout_sampling_mask
+            callback_kwargs["rollout_sampling_mask"] = get_rollout_sampling_masks(batch)
 
         return output_tensor, partial(f, **callback_kwargs)
 
@@ -419,7 +422,7 @@ def forward_only(
     rollout_data = {}
     # Store the results on the last stage
     if mpu.is_pipeline_last_stage():
-        aggregated = aggregate_forward_results(forward_data_store, data_iterator[0], args, store_prefix="")
+        aggregated = aggregate_forward_results([data for data in forward_data_store if data], data_iterator[0], args)
         for key, value in aggregated.items():
             rollout_data[f"{store_prefix}{key}"] = value
     return rollout_data
@@ -552,7 +555,7 @@ def run_forward_backward_pass(
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
     with torch.no_grad() if forward_only else nullcontext():
-        return forward_backward_func(
+        losses = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,
             model=model,
@@ -562,6 +565,8 @@ def run_forward_backward_pass(
             decoder_seq_length=args.decoder_seq_length,
             forward_only=forward_only,
         )
+    # Every rank has real rows in each step. Only those rows define the metric schema and counts.
+    return [metrics for metrics in losses if metrics]
 
 
 def train_one_step(
@@ -911,6 +916,7 @@ def save(
     non_persistent_ckpt: bool = False,
     *,
     snapshot_publisher: SnapshotPublisher | None = None,
+    async_checkpoint_access: ExitStack | None = None,
 ) -> None:
     """Persist a training checkpoint safely with forward hooks disabled.
 
@@ -922,6 +928,8 @@ def save(
         checkpointing_context (dict | None): Context passed to Megatron's save_checkpoint
             (e.g. ``{'local_checkpoint_manager': manager}`` for in-memory checkpoints).
         non_persistent_ckpt (bool): If True, save a non-persistent (in-memory) checkpoint.
+        async_checkpoint_access: For asynchronous disk writes, the rank holds this stack until
+            Megatron finishes its writer and metadata finalizers.
     """
     args = get_args()
     hashes = None
@@ -930,26 +938,30 @@ def save(
     if should_disable_forward_pre_hook(args):
         disable_forward_pre_hook(model)
 
-    if is_lora_model(model):
-        save_checkpoint_with_lora(iteration, model, optimizer, opt_param_scheduler, publisher=snapshot_publisher)
-    else:
-        if getattr(args, "optimizer_cpu_offload", False) and not args.no_save_optim:
-            for inner in cpu_adam_checkpoint_optimizers(optimizer):
-                prepare_cpu_adam_checkpoint(inner)
-        save_checkpoint(
-            iteration,
-            model,
-            optimizer,
-            opt_param_scheduler,
-            num_floating_point_operations_so_far=0,
-            train_data_iterator=None,
-            preprocess_common_state_dict_fn=None,
-            checkpointing_context=checkpointing_context,
-            non_persistent_ckpt=non_persistent_ckpt,
-        )
+    with ExitStack() as local_access:
+        if not non_persistent_ckpt:
+            owner = local_access if async_checkpoint_access is None else async_checkpoint_access
+            owner.enter_context(volume_access(args.save))
+        if is_lora_model(model):
+            save_checkpoint_with_lora(iteration, model, optimizer, opt_param_scheduler, publisher=snapshot_publisher)
+        else:
+            if getattr(args, "optimizer_cpu_offload", False) and not args.no_save_optim:
+                for inner in cpu_adam_checkpoint_optimizers(optimizer):
+                    prepare_cpu_adam_checkpoint(inner)
+            save_checkpoint(
+                iteration,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                num_floating_point_operations_so_far=0,
+                train_data_iterator=None,
+                preprocess_common_state_dict_fn=None,
+                checkpointing_context=checkpointing_context,
+                non_persistent_ckpt=non_persistent_ckpt,
+            )
 
-    if hashes is not None:
-        save_model_hashes(args, model, iteration, hashes)
+        if hashes is not None:
+            save_model_hashes(args, model, iteration, hashes)
     if should_disable_forward_pre_hook(args):
         enable_forward_pre_hook(model)
 

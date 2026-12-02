@@ -180,6 +180,9 @@ and `--async-max-concurrent-samples` for the rollout concurrency cap.
 To provision the default two B200 nodes through Modal, add `--launch-modal`
 to either training command above, plus `--modal-volume NAME --modal-mount "$TB_ROOT"`.
 Use the existing volume containing the prepared model and both datasets.
+The driver commits background evaluation results between checkpoint writes and at evaluation drain.
+Megatron checkpoint writers and trial archive writers hold shared volume locks through publication.
+Modal takes exclusive access for commit/reload.
 Pass `--modal-sandbox-secret NAME` with `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`
 for Harbor, or export those two variables before launch. The launcher requests
 64 CPUs and 1 TiB RAM per node and registers 64 CPUs with each Ray raylet.

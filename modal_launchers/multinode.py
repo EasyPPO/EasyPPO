@@ -125,16 +125,11 @@ def _node_environment(config, *, rank, addresses, judge_token):
         FRONTIERCS_JUDGE_TOKEN=judge_token,
         EASYPPO_MODAL_NODES=str(config.nodes),
         EASYPPO_MODAL_VOLUME=config.volume,
+        MILES_VOLUME_IO_ROOT=getattr(config, "output_mount", None) or config.mount,
+        MILES_VOLUME_IO_LOCK=f"/tmp/easyppo-volume-{config.run_id}.lock",
         WANDB_RUN_ID=config.run_id,
         WANDB_RESUME="allow",
     )
-    # The Terminal launcher separates live third-party logs from checkpoints.
-    # Its remaining volume users participate in the explicit access protocol.
-    if hasattr(config, "output_mount"):
-        env.update(
-            MILES_VOLUME_IO_ROOT=config.output_mount,
-            MILES_VOLUME_IO_LOCK=f"/tmp/easyppo-volume-{config.run_id}.lock",
-        )
     for interface, items in psutil.net_if_addrs().items():
         if any(item.family == socket.AF_INET and item.address == node_ip for item in items):
             env["NCCL_SOCKET_IFNAME"] = f"={interface}"

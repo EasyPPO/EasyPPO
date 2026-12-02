@@ -78,6 +78,7 @@ def _worker(actor_module, role, *, asleep=True):
     worker = object.__new__(actor_module.MegatronTrainRayActor)
     worker.args = Namespace(offload_train=True, debug_rollout_only=False, enable_sample_ownership_checker=False)
     worker.role = role
+    worker._is_first_replica_megatron_main_rank = False
     worker._asleep = asleep
     worker._heartbeat = Mock()
     worker.wake_up = Mock()
@@ -288,7 +289,8 @@ def test_save_model_does_not_manage_lifecycle(actor_module, monkeypatch):
     worker.save_model(6)
 
     save.assert_called_once_with(
-        6, worker.model, worker.optimizer, worker.opt_param_scheduler, snapshot_publisher=worker.snapshot_publisher
+        6, worker.model, worker.optimizer, worker.opt_param_scheduler, snapshot_publisher=worker.snapshot_publisher,
+        async_checkpoint_access=None,
     )
     worker.wake_up.assert_not_called()
     worker.sleep.assert_not_called()
@@ -324,6 +326,40 @@ def test_force_sync_save_overlaps_hf_export_with_async_checkpoint(actor_module, 
     worker.save_model(6, force_sync=True)
 
     assert events == ["finalize", "save", "save_hf", "finalize"]
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_checkpoint_holds_volume_lock_until_finalized(actor_module, monkeypatch, tmp_path, deferred):
+    import fcntl
+
+    from miles.backends.megatron_utils import model as megatron
+
+    mount = tmp_path / "volume"
+    lock = tmp_path / "volume.lock"
+    monkeypatch.setenv("MILES_VOLUME_IO_ROOT", str(mount))
+    monkeypatch.setenv("MILES_VOLUME_IO_LOCK", str(lock))
+    worker = _worker(actor_module, "critic", asleep=False)
+    worker.args = Namespace(async_save=deferred, save=str(mount / "critic"), save_hf=None, debug_rollout_only=False,
+                            custom_megatron_post_save_hook_path=None, offload_train=False)
+    worker.model = worker.optimizer = worker.opt_param_scheduler = worker.snapshot_publisher = None
+
+    def check_locked(*args, **kwargs):
+        with lock.open("a") as fd, pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda **kwargs: None)
+    worker.args.ci_test = False
+    monkeypatch.setattr(megatron, "get_args", lambda: worker.args)
+    monkeypatch.setattr(megatron, "should_disable_forward_pre_hook", lambda _: False)
+    monkeypatch.setattr(megatron, "is_lora_model", lambda _: False)
+    monkeypatch.setattr(megatron, "save_checkpoint", check_locked)
+    worker.save_model(1)
+    if deferred:
+        check_locked()
+        monkeypatch.setattr(actor_module, "maybe_finalize_async_save", check_locked)
+        worker.finish_async_checkpoint()
+    with lock.open("a") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.mark.parametrize("asleep", [False, True])

@@ -31,6 +31,7 @@ class EvalDispatcher:
         self._exported: list[str] = []
         self._progress_path: Path | None = None
         self._groups: dict[str, dict] = {}
+        self._progress_dirty = False
 
     async def resume_groups(self, start_rollout_id: int, *, previous_eval_due: bool) -> None:
         """Recover whole eval groups for a run with joint training checkpoints and dedicated HF exports."""
@@ -50,6 +51,7 @@ class EvalDispatcher:
             del self._groups[key]
         if stale:
             self._save_progress()
+            self.flush_progress()
 
         periodic = sorted((g for k, g in self._groups.items() if k != "baseline"), key=lambda g: g["rollout_id"])
         with volume_access(self._progress_path):
@@ -69,9 +71,15 @@ class EvalDispatcher:
         with volume_access(self._progress_path):
             self._progress_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(self._progress_path, json.dumps(self._groups))
-        # commit/reload takes the exclusive lease; release shared access first.
+        self._progress_dirty = True
+
+    def flush_progress(self) -> None:
+        """Publish local progress at a driver safe point, after all checkpoint writers finish."""
+        if not self._progress_dirty:
+            return
         if hook := getattr(self.args, "checkpoint_commit_hook", None):
             load_function(hook)()
+        self._progress_dirty = False
 
     async def dispatch(self, rollout_id: int, hf_dir: str | None = None, force: bool = False) -> None:
         """A caller-supplied ``hf_dir`` is an existing checkpoint, not one of our exports."""
@@ -114,6 +122,7 @@ class EvalDispatcher:
         if self._progress_path is not None and group is None:
             self._groups[key] = {"rollout_id": rollout_id, "hf_dir": hf_dir, "done": False}
             self._save_progress()
+            self.flush_progress()
         eval_kwargs = dict(hf_dir=hf_dir, export_time_seconds=export_time, require_marker=require_marker)
         if self._progress_path is None:
             evaluation = self.rollout_manager.eval(rollout_id, **eval_kwargs)
@@ -138,6 +147,7 @@ class EvalDispatcher:
     async def drain(self) -> None:
         while self.pending:
             await self._settle(*self.pending.popleft())
+        self.flush_progress()
 
     async def close(self, exc_type, exc, traceback) -> None:
         if exc_type is None:

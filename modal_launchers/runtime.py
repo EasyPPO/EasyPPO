@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from miles.utils.file_utils import atomic_write_text
+from miles.utils.volume_io import volume_access
 from modal_launchers.config import check_manifest
 
 
@@ -20,7 +21,8 @@ def commit_volume():
 
         commit_cluster_volume(volume, nodes=nodes, head_ip=os.environ["MASTER_ADDR"])
     else:
-        volume.commit()
+        with volume_access(exclusive=True):
+            volume.commit()
 
 
 def prepare_run(config, judge_url):

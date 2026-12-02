@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import runpy
 from functools import partial
 from types import SimpleNamespace
@@ -250,6 +251,53 @@ async def test_joint_async_writer_overlaps_next_rollout(monkeypatch, tmp_path, c
         assert "critic_train:1" not in events or events.index("finish:critic") < events.index("critic_train:1")
     else:
         assert events.index("critic_train:1") < events.index("finish:actor")
+
+
+async def test_driver_publishes_completed_baseline_after_deferred_writers_join(monkeypatch, tmp_path):
+    events = []
+    args = _make_args(
+        num_rollout=2, use_critic=True, use_rollout_logprobs=True, async_save=True, train_backend="megatron",
+        max_keep=2, save_interval=1, save=str(tmp_path / "actor"), critic_save=str(tmp_path / "critic"),
+        eval_interval=9, eval_hf_dir=str(tmp_path), hf_checkpoint="base", checkpoint_commit_hook="test.commit",
+    )
+    components = _install_driver_fakes(monkeypatch, args, events)
+    monkeypatch.setattr(train_async_driver, "remove_train_output_refs", lambda *_: None)
+    monkeypatch.setattr(train_async_driver, "finalize_checkpoint", lambda *_: None)
+    writing = set()
+    started, completed = asyncio.Event(), asyncio.Event()
+
+    async def evaluate(rollout_id, *, hf_dir, **kwargs):
+        if hf_dir == "base":
+            await started.wait()
+            completed.set()
+        return {"score": 1.0}
+
+    def commit():
+        assert not writing
+        done = json.loads((tmp_path / "eval-progress.json").read_text())["baseline"]["done"]
+        events.append(f"commit:{done}")
+
+    def install_writer(model, role):
+        async def start(step):
+            writing.add(role)
+            started.set()
+            await completed.wait()
+            return role, "workers"
+
+        async def finish(cell, workers):
+            writing.remove(role)
+            events.append(f"joined:{role}")
+
+        monkeypatch.setattr(model, "start_async_checkpoint", start, raising=False)
+        monkeypatch.setattr(model, "finish_async_checkpoint", finish, raising=False)
+
+    for model in (components.actor_model, components.critic_model):
+        install_writer(model, model.role)
+    monkeypatch.setattr(components.rollout_executor, "eval", evaluate)
+    monkeypatch.setattr("miles.ray.rollout.eval_dispatch.load_function", lambda _: commit)
+    await asyncio.wait_for(with_disposer(train_async_driver.train, args), timeout=5)
+    assert events.index("commit:False") < events.index("joined:critic") < events.index("commit:True")
+    assert events.index("commit:True") < events.index("actor_save:1")
 
 
 class TestWeightEqualityCheck:

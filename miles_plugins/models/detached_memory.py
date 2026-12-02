@@ -6,6 +6,8 @@ checkpointing can therefore call the same forward again without a cache reset.
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import groupby
+from operator import attrgetter
 
 import torch
 
@@ -60,6 +62,14 @@ class _DetachedPrefix(torch.autograd.Function):
         return None, grad[-ctx.length :]
 
 
+def _detached_episode_kv(kv: torch.Tensor) -> torch.Tensor:
+    # TE needs contiguous, zero-offset KV. Rebase once, then all prefixes share storage.
+    kv = kv.detach()
+    if kv.storage_offset() or not kv.is_contiguous():
+        return kv.clone(memory_format=torch.contiguous_format)
+    return kv
+
+
 def detached_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -74,13 +84,17 @@ def detached_attention(
     their gradients. Head dimensions remain local to the native TP rank.
     """
     outputs = []
-    for segment in segments:
-        start, end, episode_start = segment.start, segment.end, segment.episode_start
-        own_key, own_value = key[start:end], value[start:end]
-        if start > episode_start:
-            own_key = _DetachedPrefix.apply(key[episode_start:end].detach(), own_key)
-            own_value = _DetachedPrefix.apply(value[episode_start:end].detach(), own_value)
-        outputs.append(attend(query[start:end], own_key, own_value))
+    for episode_start, episode in groupby(segments, key=attrgetter("episode_start")):
+        episode = tuple(episode)
+        episode_end = episode[-1].end
+        episode_key = _detached_episode_kv(key[episode_start:episode_end])
+        episode_value = _detached_episode_kv(value[episode_start:episode_end])
+        for segment in episode:
+            start, end = segment.start, segment.end
+            prefix_length = end - episode_start
+            own_key = _DetachedPrefix.apply(episode_key[:prefix_length], key[start:end])
+            own_value = _DetachedPrefix.apply(episode_value[:prefix_length], value[start:end])
+            outputs.append(attend(query[start:end], own_key, own_value))
     return torch.cat(outputs, dim=0)
 
 

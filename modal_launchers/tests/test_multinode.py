@@ -316,6 +316,9 @@ def test_terminus_allocates_and_runs_same_recipe_on_64_cpu_nodes(monkeypatch, mo
     assert (functions[0]["cpu"], functions[0]["gpu"], functions[0]["secrets"]) == (64, "B200:8", ["harbor"])
     (_, config, volume, _, _), options = launches[0]
     assert volume == "data" and config.output == "/shared/easyppo/runs/resume-me"
+    env = multinode._node_environment(config, rank=0, addresses=["127.0.0.1"], judge_token="")
+    assert env["MILES_VOLUME_IO_ROOT"] == "/shared/easyppo"
+    assert env["MILES_VOLUME_IO_LOCK"] == "/tmp/easyppo-volume-resume-me.lock"
     assert options["cpus"] == 64
     for rank in (0, 1):
         start = multinode._ray_command(config, rank=rank, addresses=["10.0.0.1", "10.0.0.2"], cpus=options["cpus"])

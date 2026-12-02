@@ -178,6 +178,8 @@ async def train(args, *, disposer: Disposer):
             await publish_pending(*pending_checkpoint)
             pending_checkpoint = None
 
+        eval_dispatcher.flush_progress()
+
         eval_due = should_run_periodic_action(
             rollout_id,
             args.eval_interval,

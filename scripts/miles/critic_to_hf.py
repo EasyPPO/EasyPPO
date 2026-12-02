@@ -42,6 +42,7 @@ from miles.utils.hf_utils.config import load_hf_config  # noqa: E402
 hf_config = load_hf_config(args.base_hf_dir)
 text = getattr(hf_config, "text_config", hf_config)
 model_args = SimpleNamespace(
+    hf_checkpoint=args.base_hf_dir,
     hidden_size=text.hidden_size, num_attention_heads=text.num_attention_heads, num_query_groups=text.num_key_value_heads,
     kv_channels=getattr(text, "head_dim", None), num_layers=text.num_hidden_layers, vocab_size=None, sglang_enable_ep_moe=False,
 )  # fmt: skip

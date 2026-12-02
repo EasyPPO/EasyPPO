@@ -234,6 +234,10 @@ def loss_function(
           "values" (1D tensor: [count, metric1, metric2, ...]).
           Tinker losses may also return "per_datum" outputs.
     """
+    if batch.get("is_padding_microbatch"):
+        # An empty reduction stays connected to the model and cannot read NaN/Inf padding logits.
+        return logits[:0].sum(dtype=torch.float32), logits.new_zeros((), dtype=torch.int), {}
+
     parallel_state = get_parallel_state()
     num_tokens = _count_loss_tokens(args, batch["loss_masks"])
     num_samples = len(batch["response_lengths"])

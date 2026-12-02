@@ -122,6 +122,8 @@ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
 
 
 class MegatronTrainRayActor(TrainRayActor):
+    _pending_checkpoint_access: ExitStack | None = None
+
     @with_logs
     @with_defer(lambda: Timer().start("train_wait"))
     def init(
@@ -476,6 +478,9 @@ class MegatronTrainRayActor(TrainRayActor):
             return
 
         maybe_finalize_async_save(blocking=True)
+        if self._pending_checkpoint_access is not None:
+            self._pending_checkpoint_access.close()
+            self._pending_checkpoint_access = None
 
     @with_logs
     @timer
@@ -922,12 +927,15 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self._finalize_pending_async_save()
 
+        if self.args.async_save:
+            self._pending_checkpoint_access = ExitStack()
         save(
             rollout_id,
             self.model,
             self.optimizer,
             self.opt_param_scheduler,
             snapshot_publisher=self.snapshot_publisher,
+            async_checkpoint_access=self._pending_checkpoint_access,
         )
 
         if self.args.save_hf is not None and self.role == "actor":

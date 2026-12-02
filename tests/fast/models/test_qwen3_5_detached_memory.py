@@ -135,6 +135,37 @@ def test_attention_forward_preserves_prefix_values_and_stops_history_gradients(o
     assert [call[1][0] for call in layer.calls] == [2, 5, 3, 1]
 
 
+@pytest.mark.parametrize("base_offset", [0, 3])
+def test_packed_prefixes_share_episode_storage_and_match_suffix_only_gradients(base_offset):
+    packed = _packed(((2, 3, 1), (3, 1, 2)), padding=2)
+    segments = memory_segments(packed, 14)
+    generator = torch.Generator().manual_seed(25)
+    inputs = [torch.randn(14 + base_offset, heads, 3, dtype=torch.double, generator=generator)[base_offset:]
+              .requires_grad_() for heads in (4, 2, 2)]
+    q, k, v = [tensor.detach().clone().requires_grad_() for tensor in inputs]
+    reference = []
+    for segment in segments:
+        a, b, ep = segment.start, segment.end, segment.episode_start
+        reference.append(_attention(q[a:b], torch.cat((k[ep:a].detach(), k[a:b])),
+                                    torch.cat((v[ep:a].detach(), v[a:b]))))
+    reference = torch.cat(reference)
+
+    storage = []
+    def attend(query, key, value):
+        assert key.storage_offset() == value.storage_offset() == 0
+        storage.append((key.data_ptr(), value.data_ptr()))
+        return _attention(query, key, value)
+
+    result = detached_attention(*inputs, segments, attend)
+    assert len(set(storage[:3])) == len(set(storage[3:6])) == 1
+    torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    grad = torch.randn(result.shape, dtype=result.dtype, generator=generator)
+    reference.backward(grad)
+    result.backward(grad)
+    for actual, expected in zip(inputs, (q, k, v), strict=True):
+        torch.testing.assert_close(actual.grad, expected.grad, rtol=0, atol=0)
+
+
 def test_attention_without_metadata_delegates_native_arguments_unchanged():
     layer = _memory_attention()
     packed = _packed()

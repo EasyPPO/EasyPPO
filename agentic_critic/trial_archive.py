@@ -9,24 +9,27 @@ from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
+from miles.utils.volume_io import volume_access
+
 logger = logging.getLogger(__name__)
 
 
 def _write_shard(target: Path, roots: list[Path]) -> None:
     import zstandard as zstd
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.tmp")
-    try:
-        with tmp.open("xb") as raw:
-            with zstd.ZstdCompressor(level=1).stream_writer(raw, closefd=False) as compressed:
-                with tarfile.open(fileobj=compressed, mode="w|", bufsize=1024 * 1024) as tar:
-                    for root in roots:
-                        tar.add(root, arcname=root.name, recursive=True)
-        os.replace(tmp, target)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    with volume_access(target):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp")
+        try:
+            with tmp.open("xb") as raw:
+                with zstd.ZstdCompressor(level=1).stream_writer(raw, closefd=False) as compressed:
+                    with tarfile.open(fileobj=compressed, mode="w|", bufsize=1024 * 1024) as tar:
+                        for root in roots:
+                            tar.add(root, arcname=root.name, recursive=True)
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     # Never remove staging before the finished shard is published.
     for root in roots:
         try:

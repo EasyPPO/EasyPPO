@@ -114,3 +114,30 @@ async def test_retention_prunes_only_completed_snapshots(tmp_path):
     await retried.drain()
     assert [c.args[0] for c in retried.rollout_manager.eval.await_args_list] == [1]
     retried.actor_model.export_hf.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flush", ["flush_progress", "drain"])
+async def test_eval_completion_during_checkpoint_waits_for_driver_commit(tmp_path, monkeypatch, flush):
+    run = dispatcher(tmp_path, baseline=True)
+    run.args.checkpoint_commit_hook = "test.commit"
+    progress = tmp_path / "eval-progress.json"
+    saving = False
+    committed = []
+    def commit():
+        assert not saving
+        committed.append(json.loads(progress.read_text())["baseline"]["done"])
+
+    monkeypatch.setattr("miles.ray.rollout.eval_dispatch.load_function", lambda _: commit)
+    await run.resume_groups(0, previous_eval_due=False)
+    assert committed == [False]
+    saving = True
+    assert await run.pending[0][1]
+    assert json.loads(progress.read_text())["baseline"]["done"]
+    assert committed == [False]
+    saving = False
+    if flush == "flush_progress":
+        run.flush_progress()
+    await run.drain()
+    run.flush_progress()
+    assert committed == [False, True]

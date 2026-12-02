@@ -82,6 +82,8 @@ def test_rollback_keeps_matching_state_and_prunes_only_after_commit(tmp_path, mo
             )
         )
 
+        return 0.0
+
     monkeypatch.setattr(joint, "_commit_storage", commit)
     joint.finalize_checkpoint(args, 14, 2)
     assert [c[0] for c in commits] == ["9", "14"]
@@ -206,6 +208,8 @@ def test_storage_hook_makes_remote_checkpoint_visible_before_validation(tmp_path
         else:
             assert Path(args.save, joint.PPO_CHECKPOINT_TRACKER).read_text().strip() == "4"
 
+        return 0.0
+
     monkeypatch.setattr(joint, "_commit_storage", synchronize)
     joint.finalize_checkpoint(args, 4, 2)
     assert len(commits) == 2
@@ -255,6 +259,7 @@ def _executor(args):
         load=args.load,
         save_debug_event_data=None,
         ci_inject_missing_prefetched_batch_bug=False,
+        wandb_always_use_train_step=False,
     )
     executor.use_legacy_rollout_v1 = False
     executor.generate_rollout = _RolloutState()
