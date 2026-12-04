@@ -5,7 +5,7 @@ import pytest
 from tests.fast.ray.rollout.conftest import make_args, make_sample, make_samples_grouped
 
 from miles.ray.rollout.metrics import (
-    _compute_episode_response_length_metrics,
+    _compute_episode_metrics,
     _compute_metrics_from_samples,
     _compute_passrate_from_samples,
     _compute_spec_metrics,
@@ -27,7 +27,7 @@ class TestEpisodeResponseLengthMetrics:
             make_sample(group_index=1, index=2, rollout_id=10, response_length=8, loss_mask=[1, 1, 1, 1, 1, 1, 0, 0]),
         ]
 
-        out = _compute_episode_response_length_metrics(samples)
+        out = _compute_episode_metrics(samples)
 
         assert out == {
             "episode_response_length/mean": pytest.approx(5.0),
@@ -50,7 +50,7 @@ class TestEpisodeResponseLengthMetrics:
             assert out[f"episode_response_length/{statistic}"] == out[f"response_len/{statistic}"]
 
     def test_empty_samples_emit_no_episode_length_metrics(self):
-        assert _compute_episode_response_length_metrics([]) == {}
+        assert _compute_episode_metrics([]) == {}
 
     def test_total_length_counts_masked_and_unmasked_tokens_in_every_sample(self):
         samples = [
@@ -59,7 +59,7 @@ class TestEpisodeResponseLengthMetrics:
             make_sample(index=1, rollout_id=11, response_length=4, loss_mask=[1, 1, 1, 1]),
         ]
 
-        out = _compute_episode_response_length_metrics(samples)
+        out = _compute_episode_metrics(samples)
 
         assert out["episode_response_length/mean"] == pytest.approx(4.5)
         assert out["episode_total_response_length/mean"] == pytest.approx(8.0)
@@ -73,7 +73,7 @@ class TestEpisodeResponseLengthMetrics:
             remove_sample=True,
         )
 
-        out = _compute_episode_response_length_metrics([sample])
+        out = _compute_episode_metrics([sample])
 
         assert out["episode_response_length/mean"] == pytest.approx(0.0)
         assert out["episode_total_response_length/mean"] == pytest.approx(5.0)
@@ -475,18 +475,18 @@ class TestComputePassrateFromSamples:
 
         assert out["pass@1"] < out["pass@2"] < out["pass@4"]
 
-    def test_excludes_incomplete_groups(self):
+    def test_incomplete_groups_contribute_at_each_supported_k(self):
         args = make_args(n_samples_per_prompt=4, reward_key=None)
         samples = make_samples_grouped(2, 4, rewards=[1.0] * 4 + [0.0] * 4)
         samples.pop()
+        samples.append(samples[0])  # repeated segment of the same successful draw
 
         out = _compute_passrate_from_samples(args, samples)
 
-        assert out == {
-            "pass@1": pytest.approx(1.0),
-            "pass@2": pytest.approx(1.0),
-            "pass@4": pytest.approx(1.0),
-        }
+        assert out == {"pass@1": 0.5, "pass@2": 0.5, "pass@4": 1.0}
+
+        partial = _compute_passrate_from_samples(args, samples[4:7])
+        assert partial == {"pass@1": 0.0, "pass@2": 0.0}
 
 
 class TestWeightVersionMetrics:
@@ -756,6 +756,32 @@ class TestEvalMetrics:
         assert logged["eval/fcs/terminal_infra_failures/NewRemoteError"] == 1
         assert logged["eval/fcs"] == pytest.approx((1.0 + 0.2) / 3)
         assert data["fcs"]["rewards"] == [1.0, 1.0, 1.0, 0.0, 0.2]
+
+    def test_partial_eval_groups_and_episode_limits(self, monkeypatch):
+        monkeypatch.setattr("miles.ray.rollout.metrics.tracking.log", lambda *a, **kw: None)
+        samples = []
+        for index, segment, status in [
+            (0, 0, "TurnLimit"),
+            (0, 1, "TurnLimit"),
+            (2, 0, "EpisodeTokenLimit"),
+            (3, 0, "Submitted"),
+        ]:
+            sample = make_sample(group_index=None, index=index, rollout_id=index)
+            sample.metadata.update(segment=segment, harbor_rewards={}, exit_status=status)
+            samples.append(sample)
+        data = {"tb": {"samples": samples, "rewards": [0, 0, 0, 1], "n_samples_per_eval_prompt": 2}}
+        logged = log_eval_rollout_data(0, make_args(log_passrate=True), data)
+        assert logged["eval/tb-pass@1"] == 0.25
+        assert logged["eval/tb-pass@2"] == 1
+        for name in ("episode_token_limit", "turn_limit"):
+            assert logged[f"eval/tb/{name}/count"] == 1
+            assert logged[f"eval/tb/{name}/ratio"] == pytest.approx(1 / 3)
+
+    def test_no_observed_eval_draws_emit_no_pass_rates(self, monkeypatch):
+        monkeypatch.setattr("miles.ray.rollout.metrics.tracking.log", lambda *a, **kw: None)
+        logged = log_eval_rollout_data(0, make_args(log_passrate=True), {"tb": {"samples": [], "rewards": []}})
+        assert logged["eval/tb"] == 0
+        assert not any("pass@" in key for key in logged)
 
     def test_infra_failures_score_zero_and_count_toward_pass_at_k(self, monkeypatch):
         monkeypatch.setattr("miles.ray.rollout.metrics.tracking.log", lambda *a, **kw: None)

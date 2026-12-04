@@ -17,6 +17,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import Enum
+from numbers import Real
 from typing import Any
 
 from agentic_critic.miles_samples import critic_packing_budget, full_history_draw_length, memory_critic_dp_size
@@ -192,6 +193,7 @@ class DefaultDataBuffer(DataBuffer):
         self._terminal_infra_total: Counter[str] = Counter()
         self._critic_overlength_drops = 0
         self._metric_critic_overlength_drops = 0
+        self._queue_reward_sum_at_get: float | None = None
         self._metric_aborted_groups = 0
         self._metric_stale_groups = 0
         self._metric_consumed_staleness: list[int] = []
@@ -350,6 +352,7 @@ class DefaultDataBuffer(DataBuffer):
                 except asyncio.TimeoutError:
                     pass
 
+            self._queue_reward_sum_at_get = self._queue_reward_sum()
             count = num_groups
             if not self._allow_short_batch and any(entry.partial for entry in self._buffer[:count]):
                 remaining = num_groups * self._args.n_samples_per_prompt
@@ -374,6 +377,19 @@ class DefaultDataBuffer(DataBuffer):
                     self._metric_consumed_staleness.append(staleness)
                 self._record_selected_version_stats(version_stats, current_version)
             return entries
+
+    def _queue_reward_sum(self) -> float | None:
+        """Sum raw rewards over queued draws, weighting each compacted episode once."""
+        total = 0.0
+        for entry in self._buffer:
+            for draw in entry.group:
+                rows = draw if isinstance(draw, list) else [draw]
+                if rows:
+                    rewards = [row.get_reward_value(self._args) for row in rows]
+                    if not all(isinstance(reward, Real) for reward in rewards):
+                        return None
+                    total += sum(rewards) / len(rewards)
+        return total
 
     def _drop_stale(self, current_version: int | None) -> None:
         limit = self._args.max_weight_staleness
@@ -493,6 +509,9 @@ class DefaultDataBuffer(DataBuffer):
             f"{prefix}stale_groups_filtered": self._metric_stale_groups,
             **self._metric_gatherer.collect(),
         }
+        if self._queue_reward_sum_at_get is not None:
+            metrics[f"{prefix}queue_reward_sum_at_get"] = self._queue_reward_sum_at_get
+            self._queue_reward_sum_at_get = None
         if consumed := self._metric_consumed_staleness:
             metrics[f"{prefix}avg_staleness"] = sum(consumed) / len(consumed)
             metrics[f"{prefix}max_staleness"] = max(consumed)

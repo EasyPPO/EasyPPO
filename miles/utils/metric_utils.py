@@ -1,5 +1,5 @@
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any, Literal
 
 import numpy as np
@@ -42,21 +42,23 @@ def compute_pass_rate(
     group_size: int,
     num_groups: int | None = None,
 ):
-    if group_size == 1:
+    if num_groups is not None:
+        assert len(flat_rewards) == num_groups * group_size
+    groups = (flat_rewards[i : i + group_size] for i in range(0, len(flat_rewards), group_size))
+    return compute_grouped_pass_rate(groups, group_size)
+
+
+def compute_grouped_pass_rate(groups: Iterable[list[float | None]], group_size: int) -> dict[str, float]:
+    """Estimate pass@k over equally weighted prompts with at least k observed draws."""
+    if group_size <= 1:
         return {}
-
-    if num_groups is None:
-        num_groups = len(flat_rewards) // group_size
-
-    pass_rate_name_list = [2**i for i in range(int(math.log2(group_size)) + 1)]
-
-    assert len(flat_rewards) == num_groups * group_size, f"{len(flat_rewards)=} {num_groups=} {group_size=}"
-    rewards_of_group = np.asarray(flat_rewards, dtype=float).reshape(num_groups, group_size)
-
-    num_correct = np.sum(rewards_of_group == 1, axis=1)
-    num_samples = np.sum(np.asarray([r is not None for r in flat_rewards]).reshape(num_groups, group_size), axis=1)
+    counts = [(sum(r is not None for r in group), sum(r == 1 for r in group)) for group in groups]
+    if not counts:
+        return {}
+    num_samples, num_correct = np.asarray(counts).T
     log_dict = {}
-    for k in pass_rate_name_list:
+    for exponent in range(group_size.bit_length()):
+        k = 2**exponent
         eligible = num_samples >= k
         if not np.any(eligible):
             continue

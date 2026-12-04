@@ -399,6 +399,24 @@ class TestCapacity:
         with pytest.raises(AssertionError, match="below the rollout batch"):
             _make_buffer(async_data_buffer_capacity_factor=0.5, rollout_batch_size=4)
 
+    async def test_queue_reward_snapshot_includes_taken_and_remaining_draws(self) -> None:
+        buffer = _make_buffer(max_weight_staleness=5, reward_key="score").buffer
+        stale = _make_finished_group(0, weight_version=0, reward={"score": 10})
+        partial = _make_finished_group(1, weight_version=1, reward={"score": 3})[:1]
+        full = _make_finished_group(2, weight_version=6, reward={"score": 2})
+        await _put(buffer, stale)
+        await buffer.put(DataBufferInput(partial, [[partial[0], partial[0]]], partial=True))
+        await _put(buffer, full)
+        entries = await buffer.get(num_groups=1, current_version=6)
+        assert [len(entry.group) for entry in entries] == [1, 1]
+
+        await _put(buffer, full)
+        key = "rollout/fully_async/queue_reward_sum_at_get"
+        assert buffer.get_metrics()[key] == 7
+        assert key not in buffer.get_metrics()
+        await buffer.get(num_groups=1, current_version=6)
+        assert buffer.get_metrics()[key] == 6
+
     async def test_a_blocked_put_resumes_as_soon_as_a_get_frees_a_slot(self) -> None:
         """Back pressure is the whole point of the bound, and it has to lift without a poll."""
         under_test = _make_buffer(async_data_buffer_capacity_factor=2.0)

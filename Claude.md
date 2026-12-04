@@ -129,7 +129,7 @@ GPU (128 on the default allocation) and each TP1 eval engine runs at most 64 req
 | Setting | Default |
 |---|---|
 | GPU allocation | 2 nodes × 8 GPUs. Actor and critic share 6, training rollout uses 8, evaluation uses 2. Trainer TP1, one GPU per rollout or eval engine. |
-| Async rollout | 32 prompts × 12 trajectories per batch. The finished-group buffer holds four batches (128 groups). Concurrency cap 1,000 (996 in complete groups of 12), 512 requests per engine. Ray actors handle HTTP POSTs by default (disable with `--no-use-distributed-post`). Weight publication uses `in_place`; maximum weight staleness is 2 updates. |
+| Async rollout | 32 prompts × 12 trajectories per batch. The finished-group buffer holds six batches (192 groups). Concurrency cap 600 draws, 512 requests per engine. Ray actors handle HTTP POSTs by default (disable with `--no-use-distributed-post`). Weight publication uses `in_place`; maximum weight staleness is 5 updates. |
 | Generation | Terminus-2 XML, 32,768-token context, up to 8,192 new tokens per action. Compact at 16,384 context tokens, up to 6,144 new tokens per summary including thinking. Each compaction replaces the actor history with the original task and the visible summary, including an empty summary. The episode budget is 102,400 generated tokens including summaries. Training warns when 24,576 or fewer tokens remain and again at 8,192 or fewer. Other turns after the first warning show a one-line budget status. Confirmation prompts skip reminders. Evaluation disables all budget notices. |
 | Updates | 150 batches, first 30 critic-only. Eight critic updates of 48 trajectories each for a full batch (LR 5e-6, value clip 0.2, value loss coefficient 0.5). One actor update per subsequent batch (LR 3e-6, one warmup step). |
 | Critic weighting | Inverse prompt return STD with floor `1 / (2 * sqrt(n))` for binary rewards in {0, 1}. The configured group size n = 12 gives 0.1443375673, including for partial groups. |
@@ -138,6 +138,8 @@ GPU (128 on the default allocation) and each TP1 eval engine runs at most 64 req
 | Evaluation and checkpoints | Evaluate the base and every 10 rollout batches, 89 tasks × 5 trials using the training sampling parameters (temperature 1.0, top-p 1.0, top-k -1). Do not lower `--eval-interval` to 5 on the 2-GPU eval allocation: one 445-trial evaluation takes ~1.6 h, which is slower than 5 training rollouts and triggers eval backpressure that stalls the training GPUs. Save every 5 batches and at the final batch. Keep the latest three complete actor, critic and rollout checkpoints, plus the end-of-critic-warmup checkpoint (`rollout_id = num_critic_only_steps - 1`, e.g. step 29). |
 
 Modal retries a transient image startup failure once in a fresh sandbox before agent execution. An unexpected error inside a task's Harbor trial aborts that draw. The fully async collector takes 32 prompt groups per batch and trains on their surviving draws. Filtering can reduce the batch below 384 trajectories. Each optimizer step uses its actual trajectory count. If fewer than eight critic steps can occupy every data-parallel rank, the critic uses fewer steps. A batch with fewer surviving trajectories than data-parallel ranks is skipped. Packing still requires the same number of nonempty microbatches on every rank within its token budget. Each evaluation trial with an infrastructure failure scores zero and counts toward the mean reward and pass@k. Model decode errors, authentication failures, and explicit cancellation propagate. W&B updates the running training count `infra/failed_draws` and `infra/by_type/<exception>` when groups with failed draws finish, even while the trainer waits for a batch. It also reports failed draws by exception type under `rollout/fully_async/terminal_infra_failures` (since the last metrics collection) and `eval/tb21/terminal_infra_failures` (per evaluation).
+
+W&B reports `episode_token_limit/{count,ratio}` and `turn_limit/{count,ratio}` under `rollout/` and `eval/tb21/`. Each episode with a recorded exit status counts once, including across compaction. Each pass@k averages prompts with at least k observed draws. At each training dequeue, `rollout/fully_async/queue_reward_sum_at_get` sums episode rewards across all groups left after staleness filtering, including the batch being taken.
 
 **Trial diagnostics.** Terminus launchers stage each trial under node-local
 `/tmp` and hand only completed or torn-down trial directories to one archive
@@ -154,7 +156,15 @@ after verifying they are no longer used.
 **Launch.** Set the allocation below and run the command for the desired critic.
 The full-detach critic reads chronological history with gradients detached at
 segment boundaries. The actor-summary critic reads the actor's summarized context.
-Reuse the same run ID and output directory to resume that mode.
+Reuse the same run ID and output directory to continue an interrupted run.
+To branch from the critic-warmup checkpoint at step 29, use a fresh `--run-id`
+such as `tb21-9b-full-detach-from-step29` so the new curve identifies its source.
+Populate its `checkpoints` and `checkpoints_critic` directories with the step-29
+actor, critic and rollout state. In the new copy, set both model trackers
+(`latest_checkpointed_iteration.txt`) and the actor directory’s
+`latest_complete_ppo_checkpoint.txt` to `29`. Use the new ID as
+`WANDB_RUN_ID` (the Modal launcher sets it from `--run-id`). Verify that the
+new W&B curve shows the first resumed training rollout at `rollout/step = 30`.
 
 ```bash
 TB=(

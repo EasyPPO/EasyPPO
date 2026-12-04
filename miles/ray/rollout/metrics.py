@@ -10,6 +10,7 @@ from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.function_registry import load_function
 from miles.utils.iter_utils import group_by
 from miles.utils.metric_utils import (
+    compute_grouped_pass_rate,
     compute_pass_rate,
     compute_rollout_step,
     compute_statistics,
@@ -25,8 +26,6 @@ logger = logging.getLogger(__name__)
 
 def _episode_eval_rewards(rewards, samples):
     """Harbor returns the same verifier reward on every segment of an eval draw."""
-    if samples is None:
-        return rewards
     episode_rewards = {}
     for position, (sample, reward) in enumerate(zip(samples, rewards, strict=True)):
         metadata = sample.metadata or {}
@@ -35,9 +34,9 @@ def _episode_eval_rewards(rewards, samples):
             key = ("episode", sample.index) if sample.index is not None else _get_rollout_key(sample, position)
         else:
             key = ("row", position)
-        if key in episode_rewards and episode_rewards[key] != reward:
+        if key in episode_rewards and episode_rewards[key][1] != reward:
             raise ValueError(f"Conflicting evaluation rewards for {key}")
-        episode_rewards[key] = reward
+        episode_rewards[key] = (sample, reward)
     return list(episode_rewards.values())
 
 
@@ -59,9 +58,11 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
             log_dict[f"eval/{key}/terminal_infra_failures"] = failures.total()
             for kind, count in failures.items():
                 log_dict[f"eval/{key}/terminal_infra_failures/{kind}"] = count
-            log_dict |= dict_add_prefix(_compute_metrics_from_samples(args, samples), f"eval/{key}/")
+            if samples:
+                log_dict |= dict_add_prefix(_compute_metrics_from_samples(args, samples), f"eval/{key}/")
 
-        rewards = _episode_eval_rewards(raw_rewards, samples)
+        episodes = _episode_eval_rewards(raw_rewards, samples) if samples is not None else []
+        rewards = [reward for _, reward in episodes] if samples is not None else raw_rewards
         num_none = sum(1 for r in rewards if r is None)
         log_dict[f"eval/{key}-none_reward_ratio"] = num_none / len(rewards) if rewards else 0.0
         if num_none:
@@ -71,13 +72,17 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
         if truncated:
             log_dict[f"eval/{key}-truncated_ratio"] = sum(truncated) / len(truncated)
         if args.log_passrate:
-            log_dict |= dict_add_prefix(
-                compute_pass_rate(
-                    flat_rewards=rewards,
-                    group_size=dataset.get("n_samples_per_eval_prompt", args.n_samples_per_eval_prompt),
-                ),
-                f"eval/{key}-",
-            )
+            group_size = dataset.get("n_samples_per_eval_prompt", args.n_samples_per_eval_prompt)
+            if episodes and all(s.group_index is not None or s.index is not None for s, _ in episodes):
+                groups = {}
+                for (sample, _), reward in zip(episodes, rewards, strict=True):
+                    # Native eval assigns consecutive draw indices before dispatch.
+                    group = sample.group_index if sample.group_index is not None else sample.index // group_size
+                    groups.setdefault(group, []).append(reward)
+                pass_rates = compute_grouped_pass_rate(groups.values(), group_size)
+            else:
+                pass_rates = compute_pass_rate(rewards, group_size)
+            log_dict |= dict_add_prefix(pass_rates, f"eval/{key}-")
 
     logger.info(f"eval {rollout_id}: {log_dict}")
 
@@ -132,7 +137,7 @@ def _compute_metrics_from_samples(args, samples):
 
     log_dict = {}
     log_dict |= _compute_training_sample_metrics(args, samples)
-    log_dict |= _compute_episode_response_length_metrics(samples)
+    log_dict |= _compute_episode_metrics(samples)
     log_dict |= dict_add_prefix(compute_statistics(response_lengths), "response_len/")
     log_dict |= _compute_zero_std_metrics(args, samples)
     log_dict |= _compute_spec_metrics(args, samples)
@@ -191,8 +196,8 @@ def _get_rollout_key(sample: Sample, position: int) -> tuple[str, int | None, in
     return ("position", sample.group_index, position)
 
 
-def _compute_episode_response_length_metrics(samples: list[Sample]) -> dict[str, float]:
-    """Aggregate trainable and total response tokens per original rollout.
+def _compute_episode_metrics(samples: list[Sample]) -> dict[str, float]:
+    """Aggregate response tokens and terminal exit reasons per original rollout.
 
     Session compaction can split one rollout into several training samples.
     Sibling samples share a rollout ID, so their lengths are summed before
@@ -201,8 +206,11 @@ def _compute_episode_response_length_metrics(samples: list[Sample]) -> dict[str,
     """
     effective_lengths_by_rollout: dict[tuple[str, int | None, int], int] = {}
     total_lengths_by_rollout: dict[tuple[str, int | None, int], int] = {}
+    exit_statuses = {}
     for position, sample in enumerate(samples):
         rollout_key = _get_rollout_key(sample, position)
+        if status := (sample.metadata or {}).get("exit_status"):
+            exit_statuses[rollout_key] = status
         effective_response_length = 0 if sample.remove_sample else sample.effective_response_length
         effective_lengths_by_rollout[rollout_key] = (
             effective_lengths_by_rollout.get(rollout_key, 0) + effective_response_length
@@ -216,6 +224,11 @@ def _compute_episode_response_length_metrics(samples: list[Sample]) -> dict[str,
         compute_statistics(list(effective_lengths_by_rollout.values())),
         "episode_response_length/",
     )
+    if exit_statuses:
+        counts = Counter(exit_statuses.values())
+        for metric, status in (("episode_token_limit", "EpisodeTokenLimit"), ("turn_limit", "TurnLimit")):
+            log_dict[f"{metric}/count"] = counts[status]
+            log_dict[f"{metric}/ratio"] = counts[status] / len(exit_statuses)
     log_dict["episode_total_response_length/mean"] = np.mean(list(total_lengths_by_rollout.values())).item()
     return log_dict
 
@@ -402,36 +415,10 @@ def _compute_reward_cat_metrics(args, all_samples: list[Sample]):
 
 
 def _compute_passrate_from_samples(args, all_samples: list[Sample]) -> dict[str, float]:
-    """Compute pass@k metrics from samples using group_index for correct grouping.
-
-    Unlike the trainer-side log_passrate (which assumed a flat reward array with
-    contiguous groups of n_samples_per_prompt), this groups samples by their
-    group_index field and computes pass@k over complete groups only. This is
-    robust to filtering that may remove individual samples from a group —
-    incomplete groups are excluded from the estimate rather than skewing it
-    or crashing the reshape.
-
-    Called on the rollout side (before convert_samples_to_train_data), so
-    normally all samples are present and every group is complete.
-    """
-    group_size = args.n_samples_per_prompt
-    if group_size <= 1:
-        return {}
-
-    # Compacted rows repeat the reward of their original draw.
+    """Count each original draw once, including draws from partially retained prompts."""
     episodes = {_get_rollout_key(s, i): s for i, s in enumerate(all_samples)}
     groups = group_by(episodes.values(), lambda s: s.group_index)
-    completed_groups = [g for g in groups.values() if len(g) == group_size]
-    if len(completed_groups) < len(groups):
-        logger.warning(
-            f"pass@k: excluding {len(groups) - len(completed_groups)}/{len(groups)} incomplete groups (fewer than n_samples_per_prompt={group_size} samples)."
-        )
-    if not completed_groups:
-        return {}
-
-    flat_rewards = [sample.get_reward_value(args) for group in completed_groups for sample in group]
-
-    return compute_pass_rate(
-        flat_rewards=flat_rewards,
-        group_size=group_size,
+    return compute_grouped_pass_rate(
+        ([sample.get_reward_value(args) for sample in group] for group in groups.values()),
+        args.n_samples_per_prompt,
     )
