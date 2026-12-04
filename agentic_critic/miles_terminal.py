@@ -311,6 +311,7 @@ async def _generate(input):
         episode_budget_notices=not input.evaluation,
         task_path=task_path,
         task_metadata=metadata,
+        min_agent_timeout_sec=40 * 60 if input.evaluation else None,
         trials_dir=Path(getattr(input.state, "terminal_trial_root", args.terminal_trials_dir)),
         environment=args.terminal_environment,
         judge_url=getattr(args, "fcs_judge_url", None),

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 
 from harbor.agents.base import BaseAgent
+from harbor.models.task.config import TaskConfig as HarborTaskConfig
 from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig
 from harbor.models.trial.result import ExceptionInfo
 from harbor.models.verifier.result import VerifierResult
@@ -120,6 +121,7 @@ async def run_trial(
     config,
     episode_budget_notices: bool = True,
     task_metadata: dict | None = None,
+    min_agent_timeout_sec: float | None = None,
     memory_mb: int | None = None,
     docker_compose: tuple[str, ...] = (),
     judge_url: str | None = None,
@@ -163,6 +165,10 @@ async def run_trial(
         )
     else:
         agent = AgentConfig(import_path=agents[agent_protocol])
+    if min_agent_timeout_sec is not None:
+        task_config = HarborTaskConfig.model_validate_toml((task_path / "task.toml").read_text())
+        if task_config.agent.timeout_sec is not None:
+            agent.override_timeout_sec = max(task_config.agent.timeout_sec, min_agent_timeout_sec)
     metadata = task_metadata or {}
     environment_kwargs = {}
     if environment == "modal" and metadata.get("modal_task_entrypoint"):
@@ -184,7 +190,6 @@ async def run_trial(
             kwargs={"workdir": metadata["agentpick_workdir"]},
         ) if "agentpick_workdir" in metadata else VerifierConfig(),
         # Concurrent Modal VM provisioning needs headroom beyond local builds.
-        # Keep the agent and verifier execution budgets at the task defaults.
         environment_build_timeout_multiplier=6.0 if environment == "modal" else None,
         environment=EnvironmentConfig(
             type=environment if environment != "modal" else None,
