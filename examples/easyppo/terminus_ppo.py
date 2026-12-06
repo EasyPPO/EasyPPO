@@ -196,7 +196,6 @@ def main(default_mode=None):
             "--balance-data",
             "--allow-partial-train-step",
             "--async-min-group-draws", "6",
-            "--ppo-prompt-mean",
             "--eval-max-concurrent-trials-per-gpu", str(args.eval_trials_per_gpu),
             *(("--eval-sglang-max-running-requests", str(args.eval_trials_per_gpu)) if args.eval_num_gpus else ()),
             *(("--use-distributed-post",) if opts.use_distributed_post else ()),

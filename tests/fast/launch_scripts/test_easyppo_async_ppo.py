@@ -383,7 +383,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     dataset, = json.loads(base64.b64decode(encoded))["datasets"]
     assert (dataset["name"], dataset["path"]) == ("tb21", "eval.jsonl")
     assert args[args.index("--loss-type") + 1] == "score_centering"
-    assert "--fully-async" in args and "--ppo-prompt-mean" in args and "--sequence-parallel" in args
+    assert "--fully-async" in args and "--ppo-prompt-mean" not in args and "--sequence-parallel" in args
     assert float(args[args.index("--critic-return-std-floor") + 1]) == pytest.approx(0.5 / math.sqrt(12))
     assert "--recompute-loss-function" not in args
     for flag, value in {"--critic-context-mode": mode, "--critic-num-steps-per-rollout": "8",
