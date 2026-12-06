@@ -114,7 +114,7 @@ def _configure_harbor(task, resources, *, run_as_root=False):
     env["storage_mb"] = int(resources["est_disk_mb"])
     # csk4gby2 disabled per-task agent budgets at release build time. Neither
     # pinned parquet has validated_test_timeout_s, so the verifier uses the run default too.
-    for phase, seconds in (("agent", 2400), ("verifier", 600)):
+    for phase, seconds in (("agent", 2000), ("verifier", 600)):
         if phase not in document:
             document[phase] = tomlkit.table()
         document[phase]["timeout_sec"] = seconds

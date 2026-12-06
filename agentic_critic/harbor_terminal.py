@@ -123,6 +123,7 @@ async def run_trial(
     evaluation: bool = False,
     task_metadata: dict | None = None,
     min_agent_timeout_sec: float | None = None,
+    max_agent_timeout_sec: float | None = None,
     memory_mb: int | None = None,
     docker_compose: tuple[str, ...] = (),
     judge_url: str | None = None,
@@ -170,10 +171,15 @@ async def run_trial(
     timeout_floor = min_agent_timeout_sec
     if evaluation and metadata.get("dataset") == "terminal-bench-2.1":
         timeout_floor = max(7200, timeout_floor or 0)
-    if timeout_floor is not None:
+    if timeout_floor is not None or max_agent_timeout_sec is not None:
         task_config = HarborTaskConfig.model_validate_toml((task_path / "task.toml").read_text())
-        if task_config.agent.timeout_sec is not None:
-            agent.override_timeout_sec = max(task_config.agent.timeout_sec, timeout_floor)
+        timeout = task_config.agent.timeout_sec
+        if timeout is not None:
+            if timeout_floor is not None:
+                timeout = max(timeout, timeout_floor)
+            if max_agent_timeout_sec is not None:
+                timeout = min(timeout, max_agent_timeout_sec)
+            agent.override_timeout_sec = timeout
     environment_kwargs = {}
     if environment == "modal" and metadata.get("modal_task_entrypoint"):
         entrypoint = metadata["modal_task_entrypoint"]

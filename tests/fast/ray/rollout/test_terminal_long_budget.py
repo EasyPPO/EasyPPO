@@ -502,3 +502,29 @@ async def test_tb21_timeout_resolved_by_harbor(monkeypatch, tmp_path, task_timeo
         await run_trial(task_path=task, trials_dir=tmp_path / "trials", environment="docker",
                         task_metadata={"dataset": "terminal-bench-2.1"}, tokenizer=Tokenizer(),
                         decode=None, config=TerminalConfig(), agent_protocol="terminus-2", evaluation=True)
+
+
+@pytest.mark.parametrize("task_timeout,expected", [(2400, 2000), (1200, 1200), (None, None)])
+async def test_terminus_train_timeout_capped_at_2000(monkeypatch, tmp_path, task_timeout, expected):
+    from harbor.trial.trial import Trial
+    from agentic_critic.harbor_terminal import run_trial
+    from tests.agentic_critic.test_terminal_data import make_task
+
+    task = make_task(tmp_path)
+    if task_timeout is not None:
+        with (task / "task.toml").open("a") as f:
+            f.write(f"[agent]\ntimeout_sec = {task_timeout}\n")
+
+    class ConfigChecked(Exception):
+        pass
+
+    async def inspect(trial):
+        assert trial.config.agent.override_timeout_sec == expected
+        assert trial.agent_timeout_sec == expected
+        raise ConfigChecked
+
+    monkeypatch.setattr(Trial, "run", inspect)
+    with pytest.raises(ConfigChecked):
+        await run_trial(task_path=task, trials_dir=tmp_path / "trials", environment="docker",
+                        task_metadata={}, tokenizer=Tokenizer(), decode=None, config=TerminalConfig(),
+                        agent_protocol="terminus-2", evaluation=False, max_agent_timeout_sec=2000)
