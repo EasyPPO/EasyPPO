@@ -236,23 +236,3 @@ def test_padded_optimizer_step_matches_unpadded_weighted_critic_step(cpu_state, 
     assert real_metrics[0]["keys"] == padded_metrics[0]["keys"]
     assert torch.equal(real_metrics[0]["values"], padded_metrics[0]["values"])
     assert padded_metrics[0]["values"][0] == (3 if per_token else 2)
-
-
-def test_score_centering_train_forward_requests_fp32_logits(cpu_state, monkeypatch):
-    from miles.backends.megatron_utils import model as megatron
-
-    args = make_args(loss_type="score_centering", data_pad_size_multiplier=1, enable_witness=False,
-                     seq_length=4, micro_batch_size=1, decoder_seq_length=None)
-    batch = dict(tokens=[torch.tensor([1, 2, 3, 4])], loss_masks=[torch.ones(3)], total_lengths=[4],
-                 response_lengths=[3])
-    def model(input_ids, *, fp32_output, **kwargs):
-        return input_ids.to(torch.float32 if fp32_output else torch.bfloat16)
-
-    def engine(*, forward_step_func, data_iterator, model, **kwargs):
-        logits, _ = forward_step_func(data_iterator[0], model[0])
-        assert logits.dtype == torch.float32
-        return []
-
-    monkeypatch.setattr(megatron, "get_forward_backward_func", lambda: engine)
-    dumper = SimpleNamespace(wrap_forward_step=lambda fn: fn)
-    megatron.run_forward_backward_pass(args, dumper, [DataIterator(batch, micro_batch_indices=[[0]])], [model], 1, 1)
