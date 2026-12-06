@@ -10,6 +10,7 @@ Every group-level decision lives here — what to keep, what to hand to
 import asyncio
 import copy
 import logging
+import random
 import time
 from abc import ABC, abstractmethod
 from argparse import ArgumentParser, Namespace
@@ -51,6 +52,16 @@ class UnusedReason(str, Enum):
 
 
 def add_data_buffer_arguments(parser: ArgumentParser) -> None:
+    parser.add_argument(
+        "--async-data-buffer-selection",
+        type=str,
+        choices=("fifo", "random"),
+        default="fifo",
+        help=(
+            "How DefaultDataBuffer selects groups from the buffer when training consumes a batch. "
+            "'fifo' takes the oldest completed groups first; 'random' samples uniformly without replacement."
+        ),
+    )
     parser.add_argument("--async-min-group-draws", type=int, default=1,
                         help="Minimum surviving draws required to admit a finished prompt group.")
     parser.add_argument(
@@ -143,7 +154,7 @@ class _BufferCheckpoint:
 
 
 class DefaultDataBuffer(DataBuffer):
-    """Admission-ordered buffer of finished groups, filtering out what training should not see.
+    """Buffer of finished groups, filtering out what training should not see.
 
     Rejected on put, because the verdict is fixed once the group is generated:
 
@@ -166,6 +177,9 @@ class DefaultDataBuffer(DataBuffer):
         to aborted and stale groups: drop discards them, retry recycles their
         prompts for regeneration. Missing-reward and custom-filter rejections
         are discarded directly.
+    (3) selection: ``--async-data-buffer-selection`` chooses whether ``get`` takes
+        the oldest completed groups (``fifo``, default) or samples uniformly without
+        replacement (``random``, seeded by ``--rollout-seed``).
     """
 
     def __init__(self, input: DataBufferConstructorInput):
@@ -173,6 +187,10 @@ class DefaultDataBuffer(DataBuffer):
         self._args = args
 
         self._buffer: list[DataBufferInput] = []
+        self._selection = getattr(args, "async_data_buffer_selection", "fifo")
+        if self._selection not in ("fifo", "random"):
+            raise ValueError(f"Unsupported --async-data-buffer-selection: {self._selection!r}")
+        self._rng = random.Random(getattr(args, "rollout_seed", 42))
         assert args.async_data_buffer_capacity_factor > 0
         self._allow_short_batch = getattr(args, "allow_partial_train_step", False) and getattr(
             args, "critic_context_mode", None
@@ -330,7 +348,8 @@ class DefaultDataBuffer(DataBuffer):
     def _batch_ready(self, num_groups: int) -> bool:
         if len(self._buffer) < num_groups:
             return False
-        if self._allow_short_batch or not any(entry.partial for entry in self._buffer[:num_groups]):
+        checked = self._buffer if self._selection == "random" else self._buffer[:num_groups]
+        if self._allow_short_batch or not any(entry.partial for entry in checked):
             return True
         return sum(len(entry.group) for entry in self._buffer) >= num_groups * self._args.n_samples_per_prompt
 
@@ -339,14 +358,19 @@ class DefaultDataBuffer(DataBuffer):
             self._current_version = current_version
         async with self._cond:
             deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
+            taken: set[int] | None = None
             while True:
                 # filters at retrieving sample: staleness filter
                 self._drop_stale(current_version)
-                self._buffer.sort(key=lambda entry: entry.prompt_group[0].admission_seq)
                 if self._batch_ready(num_groups):
                     if not self._allow_short_batch:
                         break
-                    draws = sum(len(entry.group) for entry in self._buffer[:num_groups])
+                    if self._selection == "random":
+                        taken = set(self._rng.sample(range(len(self._buffer)), num_groups))
+                        selected = [entry for i, entry in enumerate(self._buffer) if i in taken]
+                    else:
+                        selected = self._buffer[:num_groups]
+                    draws = sum(len(entry.group) for entry in selected)
                     if draws >= self._minimum_draws:
                         break
                     logger.warning(
@@ -354,10 +378,14 @@ class DefaultDataBuffer(DataBuffer):
                     )
                     SampleOwnershipRecorder.log_dropped_samples(
                         args=self._args,
-                        samples=[prompt for entry in self._buffer[:num_groups] for prompt in entry.prompt_group],
+                        samples=[prompt for entry in selected for prompt in entry.prompt_group],
                         reason="insufficient_draws_for_dp",
                     )
-                    del self._buffer[:num_groups]
+                    if taken is not None:
+                        self._buffer = [entry for i, entry in enumerate(self._buffer) if i not in taken]
+                        taken = None
+                    else:
+                        del self._buffer[:num_groups]
                     self._cond.notify_all()
                     continue
                 if (remaining := deadline - time.monotonic()) <= 0:
@@ -370,23 +398,58 @@ class DefaultDataBuffer(DataBuffer):
                     pass
 
             self._queue_reward_sum_at_get = self._queue_reward_sum()
-            count = num_groups
-            if not self._allow_short_batch and any(entry.partial for entry in self._buffer[:count]):
-                remaining = num_groups * self._args.n_samples_per_prompt
-                for count, entry in enumerate(self._buffer, 1):
-                    if remaining <= len(entry.group):
-                        if remaining < len(entry.group):
-                            # Carry unused draws into the next batch, including their retry prompts.
-                            self._buffer.insert(count, DataBufferInput(
-                                entry.prompt_group[remaining:], entry.group[remaining:], partial=True,
-                            ))
-                            self._buffer[count - 1] = DataBufferInput(
-                                entry.prompt_group[:remaining], entry.group[:remaining], partial=True,
-                            )
-                        break
-                    remaining -= len(entry.group)
-            entries = self._buffer[:count]
-            del self._buffer[:count]
+            if self._selection == "random":
+                if not self._allow_short_batch and any(entry.partial for entry in self._buffer):
+                    remaining = num_groups * self._args.n_samples_per_prompt
+                    taken_map: dict[int, DataBufferInput] = {}
+                    split_remainder: dict[int, DataBufferInput] = {}
+                    for idx in self._rng.sample(range(len(self._buffer)), len(self._buffer)):
+                        entry = self._buffer[idx]
+                        if remaining <= len(entry.group):
+                            if remaining < len(entry.group):
+                                # Carry unused draws into the next batch, including their retry prompts.
+                                taken_map[idx] = DataBufferInput(
+                                    entry.prompt_group[:remaining], entry.group[:remaining], partial=True,
+                                )
+                                split_remainder[idx] = DataBufferInput(
+                                    entry.prompt_group[remaining:], entry.group[remaining:], partial=True,
+                                )
+                            else:
+                                taken_map[idx] = entry
+                            break
+                        taken_map[idx] = entry
+                        remaining -= len(entry.group)
+                    entries = [taken_map[i] for i in range(len(self._buffer)) if i in taken_map]
+                    new_buffer: list[DataBufferInput] = []
+                    for i, entry in enumerate(self._buffer):
+                        if i in split_remainder:
+                            new_buffer.append(split_remainder[i])
+                        elif i not in taken_map:
+                            new_buffer.append(entry)
+                    self._buffer = new_buffer
+                else:
+                    if taken is None:
+                        taken = set(self._rng.sample(range(len(self._buffer)), num_groups))
+                    entries = [entry for i, entry in enumerate(self._buffer) if i in taken]
+                    self._buffer = [entry for i, entry in enumerate(self._buffer) if i not in taken]
+            else:
+                count = num_groups
+                if not self._allow_short_batch and any(entry.partial for entry in self._buffer[:count]):
+                    remaining = num_groups * self._args.n_samples_per_prompt
+                    for count, entry in enumerate(self._buffer, 1):
+                        if remaining <= len(entry.group):
+                            if remaining < len(entry.group):
+                                # Carry unused draws into the next batch, including their retry prompts.
+                                self._buffer.insert(count, DataBufferInput(
+                                    entry.prompt_group[remaining:], entry.group[remaining:], partial=True,
+                                ))
+                                self._buffer[count - 1] = DataBufferInput(
+                                    entry.prompt_group[:remaining], entry.group[:remaining], partial=True,
+                                )
+                            break
+                        remaining -= len(entry.group)
+                entries = self._buffer[:count]
+                del self._buffer[:count]
             self._cond.notify_all()  # wake producers blocked on a full buffer
             for entry in entries:
                 version_stats = group_weight_version_stats(entry.group)

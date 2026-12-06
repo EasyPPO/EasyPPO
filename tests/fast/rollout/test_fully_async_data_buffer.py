@@ -853,15 +853,16 @@ async def test_legacy_prefetch_snapshot_salvages_only_fitting_episodes(tmp_path,
     assert buffer.get_metrics()["rollout/fully_async/critic_overlength_dropped"] == 1
 
 
-async def test_minimum_surviving_draws_and_admission_order():
+async def test_minimum_surviving_draws_and_fifo_order():
     buffer = _make_buffer(
         n_samples_per_prompt=12, rollout_batch_size=32, async_min_group_draws=6,
         actor_num_nodes=1, actor_num_gpus_per_node=6, tensor_model_parallel_size=2,
         critic_context_mode="full_detach", critic_max_tokens_per_gpu=10, allow_partial_train_step=True,
     ).buffer
+    admitted_order = []
     for seq in reversed(range(34)):
         survivors = 5 if seq == 0 else 6 + seq % 7
-        draws = [Sample(index=seq * 12 + i, admission_seq=seq, status=Sample.Status.COMPLETED, reward=1)
+        draws = [Sample(group_index=seq, index=seq * 12 + i, status=Sample.Status.COMPLETED, reward=1)
                  for i in range(12)]
         for i, draw in enumerate(draws[survivors:]):
             if i % 2:
@@ -869,13 +870,16 @@ async def test_minimum_surviving_draws_and_admission_order():
             else:
                 draw.status = Sample.Status.ABORTED
                 draw.metadata = {"terminal_infra_failure_type": "ConnectionError"}
-        assert await buffer.put(DataBufferInput(draws, draws)) == (survivors >= 6)
+        admitted = await buffer.put(DataBufferInput(draws, draws))
+        assert admitted == (survivors >= 6)
+        if admitted:
+            admitted_order.append((seq, survivors))
 
     entries = await buffer.get(num_groups=32)
-    for seq, entry in enumerate(entries, 1):
-        assert [draw.index for draw in entry.group] == list(range(seq * 12, seq * 12 + 6 + seq % 7))
+    for (seq, survivors), entry in zip(admitted_order[:32], entries, strict=True):
+        assert [draw.index for draw in entry.group] == list(range(seq * 12, seq * 12 + survivors))
     [remaining] = await buffer.get(num_groups=1)
-    assert remaining.prompt_group[0].admission_seq == 33
+    assert remaining.prompt_group[0].group_index == admitted_order[32][0]
 
 
 async def test_prefetched_batch_drops_undersized_group_within_token_budget():
@@ -885,7 +889,7 @@ async def test_prefetched_batch_drops_undersized_group_within_token_budget():
         actor_num_nodes=1, actor_num_gpus_per_node=6, tensor_model_parallel_size=2,
     ).buffer
     groups = [
-        [Sample(group_index=g, index=g * 12 + i, admission_seq=g, status=Sample.Status.COMPLETED)
+        [Sample(group_index=g, index=g * 12 + i, status=Sample.Status.COMPLETED)
          for i in range(n)]
         for g, n in enumerate([5, 6])
     ]
@@ -893,3 +897,104 @@ async def test_prefetched_batch_drops_undersized_group_within_token_budget():
     assert buffer.get_metrics()["rollout/fully_async/queue_size"] == 1
     [entry] = await asyncio.wait_for(buffer.get(num_groups=1), timeout=1)
     assert [sample.index for sample in entry.prompt_group] == list(range(12, 18))
+
+
+class TestBufferSelection:
+    async def test_random_selection_matches_seeded_sample_and_preserves_order(self) -> None:
+        import random
+
+        under_test = _make_buffer(
+            rollout_batch_size=4,
+            async_data_buffer_capacity_factor=3.0,
+            async_data_buffer_selection="random",
+            rollout_seed=123,
+        )
+        for gid in range(10):
+            await _put(under_test.buffer, _make_finished_group(gid))
+
+        expected_first = sorted(random.Random(123).sample(range(10), 4))
+        first = await under_test.buffer.get(num_groups=4)
+        assert [entry.group[0].group_index for entry in first] == expected_first
+
+        remaining_expected = [gid for gid in range(10) if gid not in expected_first]
+        rest = await under_test.buffer.get(num_groups=6)
+        assert [entry.group[0].group_index for entry in rest] == remaining_expected
+
+    async def test_random_selection_drops_stale_before_sampling(self) -> None:
+        under_test = _make_buffer(
+            rollout_batch_size=2,
+            async_data_buffer_capacity_factor=3.0,
+            max_weight_staleness=2,
+            async_data_buffer_selection="random",
+            rollout_seed=7,
+        )
+        for gid, version in [(0, 1), (1, 1), (2, 8), (3, 9), (4, 10)]:
+            await _put(under_test.buffer, _make_finished_group(gid, weight_version=version))
+
+        chosen = await under_test.buffer.get(num_groups=2, current_version=10)
+        chosen_ids = [entry.group[0].group_index for entry in chosen]
+        assert len(chosen_ids) == 2
+        assert set(chosen_ids).issubset({2, 3, 4})
+        assert [prompt[0].group_index for prompt, reason in under_test.unused] == [0, 1]
+        assert all(reason == UnusedReason.STALE for _, reason in under_test.unused)
+
+    async def test_random_selection_with_short_batch_and_min_group_draws(self) -> None:
+        import random
+
+        buffer = _make_buffer(
+            n_samples_per_prompt=12,
+            rollout_batch_size=4,
+            async_data_buffer_capacity_factor=3.0,
+            async_min_group_draws=6,
+            async_data_buffer_selection="random",
+            rollout_seed=99,
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=6,
+            tensor_model_parallel_size=2,
+            critic_context_mode="full_detach",
+            critic_max_tokens_per_gpu=10,
+            allow_partial_train_step=True,
+        ).buffer
+        for gid in range(8):
+            survivors = 6 + gid % 7
+            draws = [Sample(group_index=gid, index=gid * 12 + i, status=Sample.Status.COMPLETED, reward=1)
+                     for i in range(12)]
+            for draw in draws[survivors:]:
+                draw.critic_segments = [{"tokens": range(11)}]
+            assert await buffer.put(DataBufferInput(draws, draws))
+
+        expected = sorted(random.Random(99).sample(range(8), 4))
+        chosen = await buffer.get(num_groups=4)
+        assert [entry.group[0].group_index for entry in chosen] == expected
+
+    async def test_random_selection_with_partial_groups_and_full_batch(self) -> None:
+        buffer = _make_buffer(
+            n_samples_per_prompt=4,
+            rollout_batch_size=2,
+            async_data_buffer_capacity_factor=3.0,
+            async_data_buffer_selection="random",
+            rollout_seed=5,
+            critic_context_mode="full_detach",
+            critic_max_tokens_per_gpu=10,
+            allow_partial_train_step=False,
+        ).buffer
+        # Put 3 groups totaling 3 + 4 + 4 = 11 draws (batch requires 2 * 4 = 8 draws).
+        for gid, n_good in [(0, 3), (1, 4), (2, 4)]:
+            draws = [Sample(group_index=gid, index=gid * 10 + i, status=Sample.Status.COMPLETED, reward=1)
+                     for i in range(4)]
+            for draw in draws[n_good:]:
+                draw.critic_segments = [{"tokens": range(11)}]
+            assert await buffer.put(DataBufferInput(draws, draws))
+
+        chosen = await buffer.get(num_groups=2)
+        chosen_indices = [sample.index for entry in chosen for sample in entry.group]
+        assert len(chosen_indices) == 8
+        remaining_indices = [sample.index for entry in buffer._buffer for sample in entry.group]
+        assert len(remaining_indices) == 3
+        assert sorted(chosen_indices + remaining_indices) == sorted(
+            [0, 1, 2, 10, 11, 12, 13, 20, 21, 22, 23]
+        )
+
+    def test_invalid_selection_mode_raises(self) -> None:
+        with pytest.raises(ValueError, match="Unsupported --async-data-buffer-selection"):
+            _make_buffer(async_data_buffer_selection="bogus")

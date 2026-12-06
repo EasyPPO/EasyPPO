@@ -167,7 +167,6 @@ class Sample:
 
     group_index: int | None = None
     index: int | None = None
-    admission_seq: int = field(default=-1, kw_only=True)  # Unstamped prompts and pre-admission checkpoints.
     lineage: SampleLineage | None = None
     # Rollout execution id; None falls back to ``index``. Compact / subagent
     # siblings must share it so the rollout is counted once.

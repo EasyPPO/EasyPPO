@@ -270,22 +270,3 @@ async def test_a_group_blocked_in_put_is_restored_as_a_clean_retry(monkeypatch, 
     trained = [[sample.index for sample in group] for output in outputs for group in output.samples]
     assert trained == [[10, 11], [20, 21]]
     assert not restored._retry_buffer
-
-
-async def test_retry_keeps_admission_order_after_restore(monkeypatch, tmp_path):
-    args = _checkpoint_args(tmp_path)
-    source = FakeDataSource()
-    fn = make_fn(monkeypatch, args, source)
-    first = await fn._submit_one_group()
-    second = await fn._submit_one_group()
-    await fn._output.put(second)
-    fn._running_tasks.clear()
-    fn._recycle(first.prompt_group, None)
-    fn.save(tmp_path)
-
-    restored = make_fn(monkeypatch, args, source, generate=_generate_and_reward)
-    restored.load(tmp_path)
-    await restored._output.put(await restored._submit_one_group())
-    await restored._output.put(await restored._submit_one_group())
-    entries = await asyncio.wait_for(restored._output.get(num_groups=3), timeout=2)
-    assert [[p.admission_seq for p in entry.prompt_group] for entry in entries] == [[0, 0], [1, 1], [2, 2]]

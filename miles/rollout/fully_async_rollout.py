@@ -98,7 +98,6 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._output: DataBuffer = buffer_cls(
             DataBufferConstructorInput(args=self.args, unused_handler_fn=self._handle_unused)
         )
-        self._next_admission_seq = 0
         self._retry_buffer: deque[list[Sample]] = deque()
         self._running_tasks: list[_RunningTask] = []
 
@@ -167,10 +166,6 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         stamp_kv_cache_namespace(samples, namespace=self._curr_kv_cache_namespace)
         self._scheduler.on_submit(samples)
         [prompt_group] = samples
-        if prompt_group[0].admission_seq < 0:
-            for sample in prompt_group:
-                sample.admission_seq = self._next_admission_seq
-            self._next_admission_seq += 1
         task = asyncio.create_task(self._generate_group(prompt_group))
         self._running_tasks.append(_RunningTask(prompt_group=prompt_group, task=task))
         return task
@@ -306,7 +301,6 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
     def _checkpoint_state(self, *, background=False):
         return _FullyAsyncRolloutState(
             retry_buffer=copy.deepcopy(list(self._retry_buffer)) if background else list(self._retry_buffer),
-            next_admission_seq=self._next_admission_seq,
             running=[_copy_and_reset_for_retry(x.prompt_group) for x in self._running_tasks],
             output=self._output.snapshot_for_background_save() if background else self._output.state_dict(),
         )
@@ -316,7 +310,6 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         state: _FullyAsyncRolloutState = load_simple_checkpoint(directory=directory)
         assert not self._retry_buffer, "restore the fully async rollout state before any group was recycled"
         self._retry_buffer = deque([*state.retry_buffer, *state.running])
-        self._next_admission_seq = state.next_admission_seq
         self._output.load_state_dict(state.output)
 
 
@@ -331,7 +324,6 @@ class _FullyAsyncRolloutState:
     retry_buffer: list[list[Sample]]
     running: list[list[Sample]]
     output: Any
-    next_admission_seq: int = 0
 
 
 def _copy_and_reset_for_retry(prompt_group: list[Sample]) -> list[Sample]:
