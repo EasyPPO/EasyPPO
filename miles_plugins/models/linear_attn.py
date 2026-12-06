@@ -109,7 +109,7 @@ def gdn_recurrence(
     -> ``[b, s, H, hv]``."""
     if cp_context is not None and backend != "fla":
         raise NotImplementedError(f"GDN context parallelism requires the 'fla' backend, got {backend!r}.")
-    beta = beta_logits.sigmoid()
+    beta = beta_logits.float().sigmoid()
     g = -A_log.float().exp() * F.softplus(decay.float() + dt_bias)
     if backend == "flashqla":
         q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))

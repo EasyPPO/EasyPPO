@@ -611,7 +611,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 num_microbatches,
                 rollout_id=rollout_id,
                 store_prefix=store_prefix,
-                fp32_output=False,
+                fp32_output=True,
                 use_rollout_sampling_mask=store_prefix == "" and self.args.use_sampling_support_replay,
             )
 

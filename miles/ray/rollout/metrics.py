@@ -69,6 +69,11 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
             logger.warning(f"eval/{key}: treating {num_none}/{len(rewards)} missing rewards as zero")
             rewards = [0.0 if r is None else r for r in rewards]
         log_dict[f"eval/{key}"] = sum(rewards) / len(rewards) if rewards else 0.0
+        if episodes and all("submitted" in (sample.metadata or {}) for sample, _ in episodes):
+            log_dict[f"eval/{key}/verdict"] = log_dict[f"eval/{key}"]
+            log_dict[f"eval/{key}/submit_only"] = sum(
+                reward for (sample, _), reward in zip(episodes, rewards, strict=True) if sample.metadata["submitted"]
+            ) / len(episodes)
         if truncated:
             log_dict[f"eval/{key}-truncated_ratio"] = sum(truncated) / len(truncated)
         if args.log_passrate:

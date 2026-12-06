@@ -245,3 +245,40 @@ def test_tensor_and_context_parallel_gradients(tmp_path: Path) -> None:
 )
 def test_tensor_and_context_parallel_cuda_gradients(tmp_path: Path) -> None:
     mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(), "nccl"), nprocs=4, join=True)
+
+
+def _check_fused_fp32_shard(rank: int, rendezvous: str) -> None:
+    from miles.backends.training_utils.loss.hub import fused_log_probs as fused
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        full = torch.randn(4, 18, generator=torch.Generator().manual_seed(19)).requires_grad_()
+        shard = slice(rank * 9, (rank + 1) * 9)
+        local = full.detach()[:, shard].contiguous().requires_grad_()
+        rows = torch.tensor([0, 2])
+        ids = torch.tensor([[2, 10, -1], [13, 4, 8]])
+        group = dist.group.WORLD
+        options = fused._FusedOptions(
+            group, fused._vocab_range(local, group, 17), temperature=1.0, with_entropy=True,
+            entropy_requires_grad=True, inplace_backward=True,
+        )
+        # The public CUDA entry point selects a launch configuration from the device architecture.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(fused.kernels, "kernel_configs", lambda device: fused.kernels._FALLBACK_CONFIGS)
+            actual, entropy = fused._FusedLogProbsAndEntropy.apply(local, rows, ids, options)
+            (actual.sum() + entropy.sum()).backward()
+        reference = full[rows, :17].log_softmax(-1)
+        expected = reference.gather(1, ids.clamp_min(0)).masked_fill(ids < 0, 0.0)
+        expected_entropy = -(reference.exp() * reference).sum(-1)
+        (expected.sum() + expected_entropy.sum()).backward()
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(entropy, expected_entropy)
+        torch.testing.assert_close(local.grad, full.grad[:, shard])
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fused_fp32_tp2_forward_and_backward_on_cpu(monkeypatch, tmp_path):
+    pytest.importorskip("triton")
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+    mp.spawn(_check_fused_fp32_shard, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=True)

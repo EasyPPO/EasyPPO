@@ -57,7 +57,7 @@ async def _run_cancellable_trial(*, args, evaluation: bool, state=None, **kwargs
 
     async def run_with_start_retry():
         try:
-            return await run_trial(**kwargs)
+            return await run_trial(evaluation=evaluation, **kwargs)
         except SandboxInfrastructureFailure as exc:
             if not exc.retry_start or _collector_aborted(state, evaluation=evaluation):
                 raise
@@ -65,7 +65,7 @@ async def _run_cancellable_trial(*, args, evaluation: bool, state=None, **kwargs
         await asyncio.sleep(random.uniform(1, 3))
         if _collector_aborted(state, evaluation=evaluation):
             return None
-        return await run_trial(**kwargs)
+        return await run_trial(evaluation=evaluation, **kwargs)
 
     return await _track_trial(run_with_start_retry(), args=args, evaluation=evaluation, state=state)
 
@@ -262,8 +262,9 @@ async def _generate(input):
     candidate_count = args.rollout_top_logprobs_num if not input.evaluation else 0
     metadata = base.metadata or {}
     agent_protocol = metadata.get("agent_protocol", getattr(args, "terminal_agent_protocol", "terminal"))
-    if agent_protocol in ("terminus-2", "terminus-2-etl"):
-        metadata = {**metadata, "agent_name": "terminus-2"}
+    terminus = agent_protocol in ("terminus-2", "terminus-2-etl")
+    if terminus:
+        metadata = {**metadata, "agent_name": "terminus-2", "submitted": False}
     config = _config(args, metadata)
     task_path = Path(metadata["task_path"])
     if not task_path.is_absolute():
@@ -327,7 +328,9 @@ async def _generate(input):
     if result is None or isinstance(result, _DiscardedTrial):
         return _discarded_output(input, result, metadata)
     trace, rewards, trial_dir = result
-    if agent_protocol in ("terminus-2", "terminus-2-etl") and trace.exit_status != "Submitted":
+    if terminus:
+        metadata["submitted"] = trace.exit_status == "Submitted"
+    if terminus and not input.evaluation and not metadata["submitted"]:
         reward, reward_metadata = 0.0, {"reward_mode": "native", "reward_fallback": "unsubmitted"}
     else:
         reward, reward_metadata = _reward(args, metadata, rewards)
@@ -392,6 +395,16 @@ def _samples_from_trace(input, trace, trial_dir, metadata, agent_protocol, rewar
             "model_calls": len(trace.calls),
             "submission_scores": trace.submission_scores,
         }
+        samples.append(sample)
+    if not samples and input.evaluation and "submitted" in metadata and trace.exit_status in (
+        "AgentTimeoutError", "ContextLimit", "EpisodeTokenLimit", "TurnLimit", "SessionEnded",
+    ):
+        sample = deepcopy(input.sample)
+        sample.rollout_id = rollout_id
+        sample.reward = reward
+        sample.status = Sample.Status.TRUNCATED
+        sample.metadata = {**metadata, **reward_metadata, "exit_status": trace.exit_status,
+                           "harbor_rewards": rewards, "trial_dir": trial_dir}
         samples.append(sample)
     if not samples:
         # An oversized initial instruction is not a valid zero-token training sample.

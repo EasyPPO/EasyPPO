@@ -120,6 +120,7 @@ async def run_trial(
     decode,
     config,
     episode_budget_notices: bool = True,
+    evaluation: bool = False,
     task_metadata: dict | None = None,
     min_agent_timeout_sec: float | None = None,
     memory_mb: int | None = None,
@@ -165,17 +166,27 @@ async def run_trial(
         )
     else:
         agent = AgentConfig(import_path=agents[agent_protocol])
-    if min_agent_timeout_sec is not None:
+    metadata = task_metadata or {}
+    timeout_floor = min_agent_timeout_sec
+    if evaluation and metadata.get("dataset") == "terminal-bench-2.1":
+        timeout_floor = max(7200, timeout_floor or 0)
+    if timeout_floor is not None:
         task_config = HarborTaskConfig.model_validate_toml((task_path / "task.toml").read_text())
         if task_config.agent.timeout_sec is not None:
-            agent.override_timeout_sec = max(task_config.agent.timeout_sec, min_agent_timeout_sec)
-    metadata = task_metadata or {}
+            agent.override_timeout_sec = max(task_config.agent.timeout_sec, timeout_floor)
     environment_kwargs = {}
     if environment == "modal" and metadata.get("modal_task_entrypoint"):
-        keepalive = [metadata["modal_task_entrypoint"], "sleep", "infinity"]
+        entrypoint = metadata["modal_task_entrypoint"]
+        # Legacy rows contain only the service script. Release rows include Docker CMD.
+        legacy = isinstance(entrypoint, str)
+        keepalive = [entrypoint, "sleep", "infinity"] if legacy else entrypoint
+        # A non-interactive bash may exit successfully after service setup.
+        run = 'exec "$@"' if legacy else '"$@" && exec sleep infinity'
         if "agentpick_workdir" in metadata:
-            keepalive = ["sh", "-c", 'cd "$1" 2>/dev/null || cd /; shift; exec "$@"',
-                         "entrypoint", metadata["agentpick_workdir"], *keepalive]
+            run = 'cd "$1" 2>/dev/null || cd /; shift; ' + run
+            keepalive = [metadata["agentpick_workdir"], *keepalive]
+        if not legacy or "agentpick_workdir" in metadata:
+            keepalive = ["sh", "-c", run, "entrypoint", *keepalive]
         environment_kwargs["keepalive"] = keepalive
     if environment == "modal":
         environment_kwargs["modal_vm_runtime"] = True
@@ -222,7 +233,7 @@ async def run_trial(
         tokenizer=tokenizer,
         decode=model_decode if environment == "modal" else decode,
         config=config,
-        **({"episode_budget_notices": episode_budget_notices} if terminus else {}),
+        **({"episode_budget_notices": episode_budget_notices, "evaluation": evaluation} if terminus else {}),
     )
     if agent_protocol == "fcs-submit":
         trial.agent.bind_judge(
@@ -230,7 +241,7 @@ async def run_trial(
             max_submissions=fcs_max_submissions,
             max_turns=fcs_max_turns,
         )
-    if terminus:
+    if terminus and not evaluation:
         async def grade_submissions_only(_event):
             trial.config.verifier.disable = trial.agent.trace.exit_status != "Submitted"
 
@@ -277,7 +288,7 @@ async def run_trial(
             raise RuntimeError(
                 f"Harbor trial {trial.config.trial_name}: {error.exception_type}: {error.exception_message}"
             )
-    if terminus and trace.exit_status != "Submitted":
+    if terminus and not evaluation and trace.exit_status != "Submitted":
         return trace, {}, str(trial.paths.trial_dir)
     if result.verifier_result is None or result.verifier_result.rewards is None:
         message = f"Harbor trial {trial.paths.trial_dir} returned no verifier reward"

@@ -248,7 +248,7 @@ class TestTrainParallelConfigWiring:
 def test_compute_log_prob_replays_sampling_support_only_for_actor_scores(
     actor_module, monkeypatch, store_prefix, expected
 ):
-    """Policy log-prob forwards preserve the model's logits precision."""
+    """Actor, reference and teacher log-prob forwards all request FP32 logits."""
     worker = object.__new__(actor_module.MegatronTrainRayActor)
     worker.args = Namespace(use_sampling_support_replay=True)
     worker.model = [object()]
@@ -259,7 +259,7 @@ def test_compute_log_prob_replays_sampling_support_only_for_actor_scores(
     result = worker._compute_log_prob([], [], rollout_id=3, store_prefix=store_prefix)
 
     assert result == {"log_probs": []}
-    assert forward_only.call_args.kwargs["fp32_output"] is False
+    assert forward_only.call_args.kwargs["fp32_output"] is True
     assert forward_only.call_args.kwargs["use_rollout_sampling_mask"] is expected
 
 

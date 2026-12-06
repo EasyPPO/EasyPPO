@@ -438,10 +438,11 @@ class TerminalAgent(DefaultAgent):
         reserve = max(self.options.max_new_tokens, self.options.summary_tokens + summary_overhead)
         if not self._should_compact(current_size, reserve):
             return
+        replacement = None
         if self.options.compaction == "summary":
             summary = await self._complete(request, limit=self.options.summary_tokens, kind="summary")
             replacement = self._summary_resume(summary.text)
-        else:
+        if replacement is None:
             # Retain whole assistant/observation turns, never a dangling tool result.
             start = len(self.original_messages)
             starts = [i for i, m in enumerate(self.messages[start:], start) if m["role"] == "assistant"]
@@ -503,7 +504,9 @@ class TerminalAgent(DefaultAgent):
     def _should_compact(self, current_size: int, reserve: int) -> bool:
         return current_size >= min(self.options.compact_threshold, self.options.max_context_tokens - reserve)
 
-    def _summary_resume(self, summary: str) -> list[dict]:
+    def _summary_resume(self, summary: str) -> list[dict] | None:
+        if not summary.strip():
+            return None
         return self.original_messages + [{"role": "user", "content": "Progress summary:\n" + summary}]
 
     async def run_async(self, task: str) -> TerminalTrace:

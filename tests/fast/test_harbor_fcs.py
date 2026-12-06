@@ -345,6 +345,16 @@ async def test_fcs_samples_match_reference_with_real_template(
             sampling_params={"max_new_tokens": 4096, "temperature": 1.0},
         )
     )
+    if truncated_call == 1:
+        # This summary has no visible text and the only prior turn cannot be shortened.
+        # Preserve the recorded action and summary at the existing judge score.
+        assert requests == reference_prompts[:2]
+        [sample] = result.samples
+        assert sample.metadata["exit_status"] == "CompactionDidNotShrink"
+        assert sample.tokens == expected[0]["tokens"]
+        assert sample.loss_mask == expected[0]["loss_mask"]
+        assert sample.reward == reference.reward == 0.8
+        return
     assert requests == reference_prompts
     assert tokenizer_impl.decode(requests[0]).endswith("<think>\n")
     assert tokenizer_impl.decode(requests[1]).endswith("<think>\n")

@@ -338,7 +338,7 @@ def test_nondivisible_episode_batches_still_fail(launcher, overrides, message):
 
 
 @pytest.mark.parametrize(("mode", "arch", "flash"), [("full_detach", "blackwell", "triton"), ("actor-summary", "hopper", "fa3")])
-@pytest.mark.parametrize(("nodes", "train_nodes", "trainer_gpus", "rollout", "eval_gpus"), [(1, 1, 3, 4, 1), (2, 1, 6, 8, 2), (4, 2, 6, 16, 4), (8, 3, 8, 32, 8)])
+@pytest.mark.parametrize(("nodes", "train_nodes", "trainer_gpus", "rollout", "eval_gpus"), [(1, 1, 2, 5, 1), (2, 1, 6, 8, 2), (4, 2, 6, 16, 4), (8, 3, 8, 32, 8)])
 def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_nodes, trainer_gpus, rollout, eval_gpus):
     from examples.easyppo import terminus_ppo
 
@@ -366,9 +366,10 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     assert "--colocate" not in args and "--offload-rollout" not in args
     assert "--keep-old-actor" not in args and "--use-rollout-logprobs" in args
     assert "--filter-truncated-in-actor-loss" not in args and "--skip-eval-before-train" not in args
-    expected = {"--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 122880, "--critic-max-tokens-per-gpu": 163840,
+    expected = {"--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 122880, "--critic-max-tokens-per-gpu": 256000,
                 "--global-batch-size": 384, "--rollout-batch-size": 32, "--n-samples-per-prompt": 12,
                 "--async-max-concurrent-samples": 600, "--async-data-buffer-capacity-factor": 6, "--max-weight-staleness": 5,
+                "--async-min-group-draws": 6, "--tensor-model-parallel-size": 2, "--lr-warmup-iters": 0,
                 "--terminal-train-workers-per-node": 32, "--terminal-eval-workers-per-node": 4,
                 "--eval-max-concurrent-trials-per-gpu": 64, "--eval-sglang-max-running-requests": 64,
                 "--sglang-max-running-requests": 512,
@@ -382,7 +383,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     dataset, = json.loads(base64.b64decode(encoded))["datasets"]
     assert (dataset["name"], dataset["path"]) == ("tb21", "eval.jsonl")
     assert args[args.index("--loss-type") + 1] == "score_centering"
-    assert "--fully-async" in args and "--ppo-prompt-mean" not in args
+    assert "--fully-async" in args and "--ppo-prompt-mean" in args and "--sequence-parallel" in args
     assert float(args[args.index("--critic-return-std-floor") + 1]) == pytest.approx(0.5 / math.sqrt(12))
     assert "--recompute-loss-function" not in args
     for flag, value in {"--critic-context-mode": mode, "--critic-num-steps-per-rollout": "8",
@@ -390,7 +391,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
                         "--terminal-environment": "modal", "--terminal-agent-protocol": "terminus-2",
                         "--terminal-compact-threshold": "16384", "--terminal-max-total-tokens": "102400",
                         "--terminal-max-context-tokens": "32768", "--rollout-max-context-len": "32768",
-                        "--terminal-summary-tokens": "6144", "--n-samples-per-eval-prompt": "5",
+                        "--terminal-compaction": "summary", "--terminal-summary-tokens": "6144", "--n-samples-per-eval-prompt": "5",
                         "--terminal-max-new-tokens": "8192", "--eval-max-response-len": "8192",
                         "--rollout-max-response-len": "8192"}.items():
         assert args[args.index(flag) + 1] == value

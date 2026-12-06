@@ -26,7 +26,7 @@ class ScriptArgs(async_ppo.ScriptArgs):
     trainer_num_nodes: int | None = None
     num_gpus_per_node: int = 8
     eval_num_gpus: int | None = None
-    tensor_model_parallel_size: int = 1
+    tensor_model_parallel_size: int = 2
     rollout_gpus_per_engine: int = 1
     terminal_environment: str = "modal"
     terminal_agent_protocol: str = "terminus-2"
@@ -41,12 +41,12 @@ class ScriptArgs(async_ppo.ScriptArgs):
     eval_top_k: int | None = None
     save_interval: int = 5
     max_keep: int = 3
-    actor_lr_warmup_iters: int = 1
+    actor_lr_warmup_iters: int = 0
     use_rollout_logprobs: bool = True
     compact_threshold: int = 16384
     summary_tokens: int = 6144
     max_tokens_per_gpu: int = 120 * 1024
-    critic_max_tokens_per_gpu: int = 160 * 1024
+    critic_max_tokens_per_gpu: int = 250 * 1024
     score_centering_candidates: int = 32
     score_centering_recompute_loss: bool = False
     max_total_tokens: int = 100 * 1024
@@ -73,7 +73,10 @@ class ScriptArgs(async_ppo.ScriptArgs):
         if self.eval_num_gpus is None:
             self.eval_num_gpus = max(1, total // 8)
         if self.trainer_num_nodes is None and self.trainer_gpus_per_node is None:
-            trainer_gpus = max(1, 3 * total // 8)
+            tp = self.tensor_model_parallel_size
+            if tp < 1:
+                raise ValueError("Tensor parallel size must be positive")
+            trainer_gpus = max(1, (3 * total // 8) // tp) * tp
             # Ray places one worker per slot. Express the trainer world as equal-sized groups.
             widths = range(1, min(trainer_gpus, self.num_gpus_per_node) + 1)
             self.trainer_gpus_per_node = max(width for width in widths if trainer_gpus % width == 0)
@@ -192,6 +195,8 @@ def main(default_mode=None):
             "--log-multi-turn",
             "--balance-data",
             "--allow-partial-train-step",
+            "--async-min-group-draws", "6",
+            "--ppo-prompt-mean",
             "--eval-max-concurrent-trials-per-gpu", str(args.eval_trials_per_gpu),
             *(("--eval-sglang-max-running-requests", str(args.eval_trials_per_gpu)) if args.eval_num_gpus else ()),
             *(("--use-distributed-post",) if opts.use_distributed_post else ()),

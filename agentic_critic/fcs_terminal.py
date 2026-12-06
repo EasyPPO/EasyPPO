@@ -76,12 +76,14 @@ class FcsSubmissionAgent(TerminalAgent):
             current_size > self.options.compact_threshold or current_size >= self.options.max_context_tokens - reserve
         )
 
-    def _summary_resume(self, summary: str) -> list[dict]:
+    def _summary_resume(self, summary: str) -> list[dict] | None:
         # With thinking disabled the template already closed the block in the prompt.
         if self.options.fcs_summary_thinking:
             summary = summary_text(summary)
         if eos := getattr(self.tokenizer, "eos_token", None):
             summary = summary.replace(eos, "")
+        if not summary.strip():
+            return None
         return [{"role": "user", "content": RESUME_PROMPT.format(task=self.task_prompt, summary=summary.strip())}]
 
     async def _step(self):

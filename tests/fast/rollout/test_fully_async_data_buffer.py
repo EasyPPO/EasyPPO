@@ -94,6 +94,7 @@ def _make_args() -> Namespace:
         megatron_config=encode_megatron_config("solver", "verifier"),
         reward_key=None,
         rollout_batch_size=1,
+        n_samples_per_prompt=2,
     )
 
 
@@ -850,3 +851,45 @@ async def test_legacy_prefetch_snapshot_salvages_only_fitting_episodes(tmp_path,
     assert chosen[0].group[0][0].reward == 1.0
     assert chosen[0].prompt_group[0].reward is None
     assert buffer.get_metrics()["rollout/fully_async/critic_overlength_dropped"] == 1
+
+
+async def test_minimum_surviving_draws_and_admission_order():
+    buffer = _make_buffer(
+        n_samples_per_prompt=12, rollout_batch_size=32, async_min_group_draws=6,
+        actor_num_nodes=1, actor_num_gpus_per_node=6, tensor_model_parallel_size=2,
+        critic_context_mode="full_detach", critic_max_tokens_per_gpu=10, allow_partial_train_step=True,
+    ).buffer
+    for seq in reversed(range(34)):
+        survivors = 5 if seq == 0 else 6 + seq % 7
+        draws = [Sample(index=seq * 12 + i, admission_seq=seq, status=Sample.Status.COMPLETED, reward=1)
+                 for i in range(12)]
+        for i, draw in enumerate(draws[survivors:]):
+            if i % 2:
+                draw.critic_segments = [{"tokens": range(11)}]
+            else:
+                draw.status = Sample.Status.ABORTED
+                draw.metadata = {"terminal_infra_failure_type": "ConnectionError"}
+        assert await buffer.put(DataBufferInput(draws, draws)) == (survivors >= 6)
+
+    entries = await buffer.get(num_groups=32)
+    for seq, entry in enumerate(entries, 1):
+        assert [draw.index for draw in entry.group] == list(range(seq * 12, seq * 12 + 6 + seq % 7))
+    [remaining] = await buffer.get(num_groups=1)
+    assert remaining.prompt_group[0].admission_seq == 33
+
+
+async def test_prefetched_batch_drops_undersized_group_within_token_budget():
+    buffer = _make_buffer(
+        n_samples_per_prompt=12, critic_context_mode="full_detach",
+        critic_max_tokens_per_gpu=8, async_min_group_draws=6, allow_partial_train_step=True,
+        actor_num_nodes=1, actor_num_gpus_per_node=6, tensor_model_parallel_size=2,
+    ).buffer
+    groups = [
+        [Sample(group_index=g, index=g * 12 + i, admission_seq=g, status=Sample.Status.COMPLETED)
+         for i in range(n)]
+        for g, n in enumerate([5, 6])
+    ]
+    assert buffer.requeue_oversized_replay(groups[0] + groups[1])
+    assert buffer.get_metrics()["rollout/fully_async/queue_size"] == 1
+    [entry] = await asyncio.wait_for(buffer.get(num_groups=1), timeout=1)
+    assert [sample.index for sample in entry.prompt_group] == list(range(12, 18))

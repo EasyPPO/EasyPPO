@@ -344,17 +344,18 @@ async def test_all_truncated_batch_still_refuses_empty_actor_update_after_warmup
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["full_detach", "actor-summary"])
 @pytest.mark.parametrize("balance", [False, True])
-async def test_filtered_terminus_batch_trains_each_survivor_once(monkeypatch, mode, balance):
+@pytest.mark.parametrize("dp_size", [3, 6])
+async def test_filtered_terminus_batch_trains_each_survivor_once(monkeypatch, mode, balance, dp_size):
     samples, _ = _samples()
     survivors = set(range(384)) - {5, 82, 377}
     samples = [sample for sample in samples if sample.index in survivors]
     for sample in samples:
         sample.group_index = sample.index // 12
-    dp_size = 6
     executor = _executor(
         monkeypatch, mode=mode, dp_size=dp_size, balance=balance, samples=samples, fanout=12, critic_steps=8
     )
     executor.args.allow_partial_train_step = True
+    executor.args.ppo_prompt_mean = True
     executor.args.max_tokens_per_gpu = 32
     executor.args.critic_max_tokens_per_gpu = 40
     pack = await executor.get(0)

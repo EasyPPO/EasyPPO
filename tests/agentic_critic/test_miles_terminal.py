@@ -230,7 +230,7 @@ async def test_external_cancellation_propagates_after_trial_cleanup(monkeypatch)
     started = asyncio.Event()
     cleaned = []
 
-    async def trial():
+    async def trial(*, evaluation):
         started.set()
         try:
             await asyncio.Event().wait()
@@ -253,7 +253,7 @@ async def test_abort_preserves_evaluation_and_other_rollout_owner(monkeypatch):
     ready, finish = asyncio.Queue(), asyncio.Event()
     cleaned = []
 
-    async def trial(*, label):
+    async def trial(*, label, evaluation):
         await ready.put(label)
         try:
             await finish.wait()
@@ -299,7 +299,7 @@ async def test_invalid_trial_trace_discards_only_its_draw(monkeypatch, tmp_path,
         trace.record(trace.segments[-1].tokens + [2], completion("second"), kind="summary")
 
     async def trial(**kwargs):
-        return trace, {}, "/trial"
+        return trace, {"reward": 1.0} if evaluation else {}, "/trial"
 
     monkeypatch.setattr(harbor_terminal, "run_trial", trial)
     args = args_for(tmp_path)
@@ -313,3 +313,23 @@ async def test_invalid_trial_trace_discards_only_its_draw(monkeypatch, tmp_path,
     assert result.samples.metadata["terminal_infra_failure_type"] == "InvalidTrialTrace"
     assert result.samples.metadata["trial_dir"] == "/trial"
     assert result.samples.reward == (0.0 if evaluation else None)
+
+
+@pytest.mark.asyncio
+async def test_eval_timeout_before_first_completion_keeps_verdict(monkeypatch, tmp_path):
+    from agentic_critic.terminal_env import TerminalTrace
+
+    make_task(tmp_path)
+    async def trial(**kwargs):
+        return TerminalTrace(exit_status="AgentTimeoutError", truncated=True), {"reward": 1.0}, "/trial"
+
+    monkeypatch.setattr(harbor_terminal, "run_trial", trial)
+    args = args_for(tmp_path)
+    args.terminal_agent_protocol = "terminus-2"
+    output = await miles_terminal.generate(SimpleNamespace(
+        args=args, sample=Sample(index=9, metadata={"task_path": "task"}), evaluation=True,
+        state=SimpleNamespace(tokenizer=Tokenizer()), sampling_params={},
+    ))
+    [sample] = output.samples
+    assert sample.reward == 1 and sample.metadata["submitted"] is False
+    assert sample.status == Sample.Status.TRUNCATED and sample.response_length == 0

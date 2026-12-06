@@ -233,7 +233,7 @@ async def test_transient_start_recovers_without_replaying_group(monkeypatch):
     monkeypatch.setattr(miles_terminal.random, "uniform", lambda *_: 0)
     monkeypatch.setattr(harbor_terminal, "run_trial", run)
     result = await miles_terminal._run_cancellable_trial(args=object(), evaluation=False, task_path="task")
-    assert result == "finished" and attempts == [{"task_path": "task"}] * 2
+    assert result == "finished" and attempts == [{"task_path": "task", "evaluation": False}] * 2
 
 
 @pytest.mark.parametrize("kind,trace,start,expected", [

@@ -149,6 +149,7 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
         return _create_with_all_fields(
             Sample,
             group_index=_merge_equal_value("group_index"),
+            admission_seq=_merge_equal_value("admission_seq"),
             index=_merge_equal_value("index"),
             lineage=_merge_equal_value("lineage"),
             rollout_id=_merge_equal_value("rollout_id"),

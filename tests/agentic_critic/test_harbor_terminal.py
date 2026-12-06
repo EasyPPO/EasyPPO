@@ -181,33 +181,40 @@ async def test_harbor_command_timeout_recovers_but_infrastructure_failure_propag
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("submitted", [True, False])
-async def test_terminus_only_grades_confirmed_submissions(monkeypatch, tmp_path, submitted):
-    from agentic_critic import harbor_terminal
+@pytest.mark.parametrize("ending", ["Submitted", "TurnLimit", "AgentTimeoutError", "ContextLimit", "EpisodeTokenLimit", "SessionEnded"])
+@pytest.mark.parametrize("evaluation", [False, True])
+async def test_terminus_verifier_policy(monkeypatch, tmp_path, ending, evaluation):
+    from unittest.mock import AsyncMock
 
-    trace = TerminalTrace(exit_status="Submitted" if submitted else "TurnLimit")
-    hooks = {}
+    from harbor.models.verifier.result import VerifierResult
+    from harbor.trial.errors import AgentTimeoutError
+    from harbor.trial.hooks import TrialEvent
+    from harbor.trial.single_step import SingleStepTrial
 
-    async def create(config):
-        async def run():
-            await hooks[harbor_terminal.TrialEvent.AGENT_END](None)
-            assert config.verifier.disable != submitted
-            verdict = SimpleNamespace(rewards={"reward": 1.0}) if submitted else None
-            return SimpleNamespace(exception_info=None, verifier_result=verdict)
+    async def agent_phase(trial, **kwargs):
+        # Harbor emits AGENT_END in finally, before it records an agent timeout.
+        try:
+            if ending == "AgentTimeoutError":
+                raise AgentTimeoutError("test timeout")
+            trial.agent.trace.exit_status = ending
+        finally:
+            await trial._emit(TrialEvent.AGENT_END)
 
-        return SimpleNamespace(
-            config=config, run=run, add_hook=hooks.__setitem__,
-            agent=SimpleNamespace(bind=lambda **kwargs: None, trace=trace),
-            paths=SimpleNamespace(trial_dir=tmp_path),
-        )
+    verifier = AsyncMock(return_value=VerifierResult(rewards={"reward": 1.0}))
+    monkeypatch.setattr(SingleStepTrial, "_run_agent_phase", agent_phase)
+    monkeypatch.setattr(SingleStepTrial, "_run_shared_verifier", verifier)
+    for name in ("_prepare", "_sync_agent_output", "_upload_agent_logs", "_collect_artifacts",
+                 "_stop_agent_environment", "_finalize"):
+        monkeypatch.setattr(SingleStepTrial, name, AsyncMock())
 
-    monkeypatch.setattr(harbor_terminal.Trial, "create", create)
     actual, rewards, _ = await run_trial(
-        task_path=tmp_path, trials_dir=tmp_path, environment="modal",
-        tokenizer=Tokenizer(), decode=None, config=TerminalConfig(), agent_protocol="terminus-2",
+        task_path=make_task(tmp_path), trials_dir=tmp_path / "trials", environment="docker",
+        tokenizer=Tokenizer(), decode=None, config=TerminalConfig(), agent_protocol="terminus-2", evaluation=evaluation,
     )
-    assert actual is trace
-    assert rewards == ({"reward": 1.0} if submitted else {})
+    should_grade = evaluation or ending == "Submitted"
+    assert verifier.await_count == int(should_grade)
+    assert actual.exit_status == ending
+    assert rewards == ({"reward": 1.0} if should_grade else {})
 
 
 @pytest.mark.asyncio
@@ -263,3 +270,69 @@ async def test_agentpick_integrity_and_service_start(monkeypatch, tmp_path, chan
                        "protected_cmds": ["cat " + shlex.quote(str(command_output))]},
     )
     assert rewards == {"reward": float(not changed)}
+
+
+@pytest.mark.asyncio
+async def test_release_service_argv_reaches_harbor_keepalive(monkeypatch, tmp_path):
+    import hashlib
+    import os
+    import shlex
+    import subprocess
+    import tarfile
+
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import make_miles_agentpick_data as data
+
+    cases = {
+        "tw_101812": ["/usr/local/bin/entrypoint.sh", "bash"],
+        "rts_task_478a3e0a7c6967e4c91eba91": ["/entrypoint.sh", "bash"],
+        "tw_100135": ["/entrypoint.sh", "sleep", "infinity"],
+        "quoted": ["/entrypoint.sh", "--label", "value with spaces", "$(exit 99)"],
+    }
+    release = tmp_path / "release"
+    rows = []
+    for label, argv in cases.items():
+        make_task(release / "sources/corpus/tasks", label)
+        rows.append({"label": label, "prompt": "Start service.", "metadata": {
+            "corpus": "corpus", "dockerfile": "FROM ubuntu", "entrypoint": shlex.join(argv),
+            "workdir": str(tmp_path), "tmax": {},
+            "resource_inputs": {"req_cpus": 1, "req_memory_mb": 1024, "est_disk_mb": 1024},
+        }})
+    (release / "mix.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    (release / "manifest.json").write_text(json.dumps({"release_sha256": data._RELEASE_ID, "rows": len(rows)}))
+    archive = tmp_path / "release.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.add(release, arcname=".")
+    monkeypatch.setattr(data, "_RELEASE_TAR_SHA256", hashlib.sha256(archive.read_bytes()).hexdigest())
+    data.prepare_release(tmp_path / "prepared", tmp_path)
+
+    # Use harmless local executables in place of the image services and infinite sleep.
+    service = tmp_path / "entrypoint.sh"
+    service.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > argv\ncase "$1" in bash|sleep) exec "$@";; esac\n')
+    service.chmod(0o755)
+    sleep = tmp_path / "sleep"
+    sleep.write_text('#!/bin/sh\ntest "$1" = infinity && exit 42\n')
+    sleep.chmod(0o755)
+    create = AsyncMock(return_value=SimpleNamespace(
+        agent=SimpleNamespace(bind=lambda **kwargs: None, trace=TerminalTrace()),
+        run=AsyncMock(return_value=SimpleNamespace(exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 1.0}))),
+        paths=SimpleNamespace(trial_dir=tmp_path),
+    ))
+    monkeypatch.setattr(Trial, "create", create)
+    prepared = tmp_path / "prepared/agentpick-802/train.jsonl"
+    for row in map(json.loads, prepared.read_text().splitlines()):
+        meta = row["metadata"]
+        expected = cases[meta["source_task_id"]]
+        assert meta["modal_task_entrypoint"] == expected
+        await run_trial(task_path=tmp_path, trials_dir=tmp_path, environment="modal",
+                        tokenizer=None, decode=None, config=TerminalConfig(), task_metadata=meta)
+        argv = create.await_args.args[0].environment.kwargs["keepalive"]
+        assert argv[-len(expected):] == expected
+        argv[-len(expected)] = str(service)
+        process = subprocess.run(argv, env={**os.environ, "PATH": f'{tmp_path}:{os.environ["PATH"]}'},
+                                 stdin=subprocess.DEVNULL, timeout=3)
+        assert process.returncode == 42
+        assert (tmp_path / "argv").read_text().splitlines() == expected[1:]

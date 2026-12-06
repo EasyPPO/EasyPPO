@@ -4,6 +4,7 @@ import asyncio
 import re
 import shlex
 from dataclasses import replace
+from uuid import uuid4
 
 from tenacity import retry_if_not_exception_type
 
@@ -13,6 +14,7 @@ from harbor.llms.base import BaseLLM, ContextLengthExceededError, LLMResponse, O
 from harbor.models.metric import UsageInfo
 
 from agentic_critic.terminal_env import EpisodeLimit, TerminalAgent, finish_write
+from agentic_critic.terminus_tmux import TerminusTmuxEnvironment
 
 
 ETL_SMOKE_TASK_ID = "task_002307_b945c419"
@@ -38,7 +40,7 @@ class _TerminusSession(TerminalAgent):
         )
         return request
 
-    def _summary_resume(self, summary: str) -> list[dict]:
+    def _summary_resume(self, summary: str) -> list[dict] | None:
         # SGLang can include Qwen's reasoning and EOS in its text response.
         visible = summary.partition("<|im_end|>")[0].partition("<|endoftext|>")[0]
         if self.options.enable_thinking and self.trace.calls[-1]["finish_reason"] == "length" and "</think>" not in visible:
@@ -59,6 +61,16 @@ class _TerminusSession(TerminalAgent):
 
 
 class _TerminusXMLParser(TerminusXMLPlainParser):
+    def parse_response(self, response):
+        result = super().parse_response(response)
+        if not (result.commands or result.error or result.is_task_complete):
+            content = self._extract_response_content(response)
+            if self._extract_sections(content, []).get("commands"):
+                note = ('- Commands section has text but no <keystrokes> elements, so nothing was executed. '
+                        'Wrap each command as <keystrokes duration="1.0">your command\n</keystrokes>.')
+                result.warning = f"{result.warning}\n{note}" if result.warning else note
+        return result
+
     def _find_top_level_tags(self, content):
         # TorchTitan's SafeTerminusXMLParser cleans only diagnostics, preserving keystrokes.
         clean = re.sub(r"<[^>]*>", lambda m: m[0] if m[0][1:-1].strip() else "", content)
@@ -114,7 +126,7 @@ class MilesTerminalLLM(BaseLLM):
     def _episode_budget_notice(self, prompt: str, used: int, budget: int) -> str:
         if not self._episode_budget_notices or budget <= 0 or used <= 0:
             return ""
-        if prompt.strip() == "Are you sure you want to mark the task as complete?":
+        if "Are you sure you want to mark the task as complete?" in prompt:
             return ""
         left = max(0, budget - used)
         due = {threshold for threshold in (24 * 1024, 8 * 1024) if left <= threshold}
@@ -188,14 +200,21 @@ class MilesTerminus2(Terminus2):
     def _init_llm(self, **kwargs):
         return MilesTerminalLLM()
 
-    def bind(self, *, tokenizer, decode, config, episode_budget_notices: bool = True):
+    def bind(self, *, tokenizer, decode, config, episode_budget_notices: bool = True, evaluation: bool = False):
+        self._evaluation = evaluation
+        self._acted = False
+        self._unusable_turns = 0
         self._llm.bind(tokenizer, decode, config, episode_budget_notices=episode_budget_notices)
         if type(self._parser) is TerminusXMLPlainParser:
             self._parser = _TerminusXMLParser()
         self.trace = self._llm.session.trace
 
     async def setup(self, environment):
-        await super().setup(environment)
+        terminal = TerminusTmuxEnvironment(environment, self.name())
+        await terminal.prepare()
+        await super().setup(terminal)
+        await terminal.bind()
+        self._session._TMUX_SEND_KEYS_MAX_COMMAND_LENGTH = min(self._session._TMUX_SEND_KEYS_MAX_COMMAND_LENGTH, 4000)
         self._previous_pane = None
         self._session.get_incremental_output = self._observe_terminal
 
@@ -204,9 +223,10 @@ class MilesTerminus2(Terminus2):
         # screens and scrollback resets use the current visible screen.
         target = shlex.quote(self._session._session_name)
         previous = self._previous_pane
+        separator = uuid4().hex
         capture = f"tmux capture-pane -p -t {target}"
         command = f"""set -e
-state=$(tmux display-message -p -t {target} '#{{history_size}} #{{cursor_y}} #{{alternate_on}} #{{pane_id}}')
+state=$(tmux display-message -p -t {target} '#{{history_size}} #{{cursor_y}} #{{alternate_on}} #{{pane_id}} #{{pid}} #{{pane_pid}}')
 set -- $state
 printf '%s\n' "$state"
 """
@@ -216,18 +236,26 @@ printf '%s\n' "$state"
                 command += f"""if [ "$3" = 0 ] && [ "$4" = {shlex.quote(pane)} ] && [ "$1" -ge {history} ]; then
     delta=$({capture} -S "$(({cursor} - ($1 - {history})))" && printf .) || exit 1
     delta=${{delta%.}}
-    case "$delta" in *[![:space:]]*) printf 'new\n%s' "$delta"; exit 0;; esac
+    case "$delta" in *[![:space:]]*) printf 'new\n'; {capture}; printf '%s\n%s' '{separator}' "$delta"; exit 0;; esac
 fi
 """
         command += f"printf 'screen\n'\n{capture}"
-        result = await self._session.environment.exec(command, user=self._session._user)
+        terminal = self._session.environment
+        result = await terminal.observe(command, user=self._session._user)
         if result.return_code != 0:
             raise RuntimeError(f"Terminus could not observe tmux: {result.stderr}")
         header, mode, output = result.stdout.split("\n", 2)
-        history, cursor, alternate, pane = header.split()
+        history, cursor, alternate, pane, server_pid, pane_pid = header.split()
+        if (server_pid, pane_pid) != (terminal.server, terminal.pane):
+            raise RuntimeError("Terminus tmux server or pane changed during the episode")
         self._previous_pane = (int(history), int(cursor), int(alternate), pane)
         label = "New Terminal Output" if mode == "new" else "Current Terminal Screen"
-        return f"{label}:\n{output}"
+        screen = output
+        if mode == "new":
+            screen, output = output.split(separator + "\n", 1)
+        scrolled = previous is not None and int(history) > previous[0]
+        note = terminal.finish_observation(output, screen, incremental=mode == "new", scrolled=scrolled)
+        return f"{label}:\n{output}{note}"
 
     async def _run_agent_loop(self, *args, **kwargs):
         # Harbor's run() also dumps the complete trajectory in its finally block.
@@ -257,16 +285,28 @@ fi
     async def _handle_llm_interaction(self, *args, **kwargs):
         interaction = await super()._handle_llm_interaction(*args, **kwargs)
         commands, is_complete, feedback, *_ = interaction
-        self._confirmed_complete = self._pending_completion and is_complete and "ERROR:" not in (feedback or "")
+        error = (feedback or "").startswith("ERROR:")
+        self._confirmed_complete = self._pending_completion and is_complete and not error
         self.trace.n_commands += len(commands)
-        self.trace.n_format_errors += int(not commands and not is_complete)
+        usable = not error and (bool(commands) or is_complete)
+        self.trace.n_format_errors += int(not usable)
+        if not self._evaluation:
+            if usable:
+                self._acted = True
+                self._unusable_turns = 0
+            else:
+                self._unusable_turns += 1
+                if error and not self._acted:
+                    raise EpisodeLimit("StrictOpening")
+                if self._unusable_turns >= 5:
+                    raise EpisodeLimit("UnusableTurnLimit")
         return interaction
 
     async def _execute_commands(self, commands, session):
         try:
             return await super()._execute_commands(commands, session)
         except RuntimeError as exc:
-            missing = ("no server running on ", "can't find session:", "can't find pane:", "can't find window:")
+            missing = ("no server running on ", "error connecting to ", "can't find session:", "can't find pane:", "can't find window:")
             if not any(message in str(exc) for message in missing):
                 raise
             # An agent can exit its own shell (including with Ctrl-D). Confirm
@@ -275,7 +315,10 @@ fi
             result = await session.environment.exec(
                 command=f"tmux has-session -t {shlex.quote(session._session_name)}", user=session._user
             )
-            if result.return_code != 1 or not (result.stderr or "").startswith(missing):
+            stderr = result.stderr or ""
+            if stderr.startswith("error connecting to ") and "(No such file or directory)" not in stderr:
+                raise
+            if result.return_code != 1 or not stderr.startswith(missing):
                 raise
             self.logger.warning("Agent terminal session ended before submission")
             raise EpisodeLimit("SessionEnded") from exc

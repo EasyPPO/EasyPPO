@@ -51,6 +51,8 @@ class UnusedReason(str, Enum):
 
 
 def add_data_buffer_arguments(parser: ArgumentParser) -> None:
+    parser.add_argument("--async-min-group-draws", type=int, default=1,
+                        help="Minimum surviving draws required to admit a finished prompt group.")
     parser.add_argument(
         DATA_BUFFER_PATH_PER_MODEL_FLAG,
         type=str,
@@ -105,7 +107,7 @@ class DataBuffer(ABC):
     """
 
     @abstractmethod
-    async def put(self, input: DataBufferInput) -> None:
+    async def put(self, input: DataBufferInput) -> bool | None:
         """Accept a finished group; may store it, reject it, or evict to make room."""
 
     @abstractmethod
@@ -141,7 +143,7 @@ class _BufferCheckpoint:
 
 
 class DefaultDataBuffer(DataBuffer):
-    """FIFO buffer of finished groups, filtering out what training should not see.
+    """Admission-ordered buffer of finished groups, filtering out what training should not see.
 
     Rejected on put, because the verdict is fixed once the group is generated:
 
@@ -176,6 +178,9 @@ class DefaultDataBuffer(DataBuffer):
             args, "critic_context_mode", None
         ) in ("full_detach", "actor-summary")
         self._minimum_draws = memory_critic_dp_size(args) if self._allow_short_batch else 1
+        self._min_group_draws = getattr(args, "async_min_group_draws", 1)
+        if not 1 <= self._min_group_draws <= args.n_samples_per_prompt:
+            raise ValueError("--async-min-group-draws must be between 1 and --n-samples-per-prompt")
         self._capacity = int(args.async_data_buffer_capacity_factor * args.rollout_batch_size)
         assert self._capacity >= args.rollout_batch_size, (
             f"buffer capacity {self._capacity} is below the rollout batch of {args.rollout_batch_size} groups that "
@@ -204,15 +209,26 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
 
-    async def put(self, input: DataBufferInput) -> None:
-        if not self._keep_fitting_critic_draws(input) or not self._preput_filter(input):
-            return
+    async def put(self, input: DataBufferInput) -> bool:
+        if not self._keep_fitting_critic_draws(input) or not self._preput_filter(input) or not self._enough_draws(input):
+            return False
 
         async with self._cond:
             while self._batch_ready(self._capacity):
                 await self._cond.wait()
             self._buffer.append(input)
             self._cond.notify_all()
+            return True
+
+    def _enough_draws(self, entry: DataBufferInput) -> bool:
+        if len(entry.group) >= self._min_group_draws:
+            return True
+        logger.info("Dropping group with %d surviving draws below minimum %d", len(entry.group), self._min_group_draws)
+        self._metric_gatherer.on_dynamic_filter_drop(reason="insufficient_group_draws")
+        SampleOwnershipRecorder.log_dropped_samples(
+            args=self._args, samples=entry.prompt_group, reason="insufficient_group_draws"
+        )
+        return False
 
     def _keep_fitting_critic_draws(self, entry: DataBufferInput) -> bool:
         if not entry.group:
@@ -326,6 +342,7 @@ class DefaultDataBuffer(DataBuffer):
             while True:
                 # filters at retrieving sample: staleness filter
                 self._drop_stale(current_version)
+                self._buffer.sort(key=lambda entry: entry.prompt_group[0].admission_seq)
                 if self._batch_ready(num_groups):
                     if not self._allow_short_batch:
                         break
@@ -463,7 +480,7 @@ class DefaultDataBuffer(DataBuffer):
             self._critic_overlength_drops = state.overlength_total
             self._metric_critic_overlength_drops = state.overlength_since_metrics
             state = state.entries
-        self._buffer = [entry for entry in state if self._keep_fitting_critic_draws(entry)]
+        self._buffer = [entry for entry in state if self._keep_fitting_critic_draws(entry) and self._enough_draws(entry)]
 
     def requeue_oversized_replay(self, samples: list[Sample]) -> bool:
         """Salvage healthy draws from a prefetched batch captured before packing on an older run."""
@@ -487,11 +504,11 @@ class DefaultDataBuffer(DataBuffer):
             self._keep_fitting_critic_draws(entry)
             entries.append(entry)
 
-        if not any(entry.partial for entry in entries):
+        if not any(entry.partial or len(entry.group) < self._min_group_draws for entry in entries):
             return False
         for entry in entries:
             entry.partial = len(entry.group) != self._args.n_samples_per_prompt
-        self._buffer[:0] = [entry for entry in entries if entry.group]
+        self._buffer[:0] = [entry for entry in entries if entry.group and self._enough_draws(entry)]
         return True
 
     def get_metrics(self, trainer_model_id: str | None = None) -> dict[str, float]:

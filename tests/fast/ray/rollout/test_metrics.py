@@ -767,11 +767,13 @@ class TestEvalMetrics:
             (3, 0, "Submitted"),
         ]:
             sample = make_sample(group_index=None, index=index, rollout_id=index)
-            sample.metadata.update(segment=segment, harbor_rewards={}, exit_status=status)
+            sample.metadata.update(segment=segment, harbor_rewards={}, exit_status=status, submitted=status == "Submitted")
             samples.append(sample)
-        data = {"tb": {"samples": samples, "rewards": [0, 0, 0, 1], "n_samples_per_eval_prompt": 2}}
+        data = {"tb": {"samples": samples, "rewards": [1, 1, 0, 1], "n_samples_per_eval_prompt": 2}}
         logged = log_eval_rollout_data(0, make_args(log_passrate=True), data)
-        assert logged["eval/tb-pass@1"] == 0.25
+        assert logged["eval/tb"] == logged["eval/tb/verdict"] == 2 / 3
+        assert logged["eval/tb/submit_only"] == 1 / 3
+        assert logged["eval/tb-pass@1"] == 0.75
         assert logged["eval/tb-pass@2"] == 1
         for name in ("episode_token_limit", "turn_limit"):
             assert logged[f"eval/tb/{name}/count"] == 1

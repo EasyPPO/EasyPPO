@@ -7,6 +7,7 @@ import hashlib
 import json
 import random
 import re
+import shlex
 import shutil
 import tarfile
 import tempfile
@@ -216,7 +217,7 @@ def prepare_release(tasks_dir, archive_dir):
                 if entries := metadata["tmax"].get(key):
                     record["metadata"][key] = entries
             if metadata.get("entrypoint"):
-                record["metadata"]["modal_task_entrypoint"] = metadata["entrypoint"].split()[0]
+                record["metadata"]["modal_task_entrypoint"] = shlex.split(metadata["entrypoint"])
             records.append(record)
         if len(records) != manifest["rows"]:
             raise ValueError("Published mix length differs from its manifest")

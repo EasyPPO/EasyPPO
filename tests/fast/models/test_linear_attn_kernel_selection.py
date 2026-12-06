@@ -117,3 +117,19 @@ def test_fla_flashqla_equivalence(dtype_name, atol, rtol):
     )
 
     torch.testing.assert_close(flashqla_out, fla_out, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("backend", ["fla", "flashqla"])
+def test_gdn_passes_fp32_sigmoid_to_kernel(monkeypatch, backend):
+    import torch
+
+    def kernel(q, k, v, *, beta, g, **kwargs):
+        return beta, None
+
+    monkeypatch.setattr(linear_attn, "gdn_kernel", lambda name: kernel)
+    x = torch.tensor([0.75, -0.31], dtype=torch.bfloat16, requires_grad=True)
+    beta = linear_attn.gdn_recurrence(x, x, x, x, x, x, x, backend=backend, cu_seqlens=None, cp_context=None)
+    torch.testing.assert_close(beta, x.float().sigmoid())
+    assert not torch.equal(beta, x.sigmoid())
+    beta.sum().backward()
+    assert x.grad.isfinite().all()

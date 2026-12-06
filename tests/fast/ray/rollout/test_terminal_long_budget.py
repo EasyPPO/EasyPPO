@@ -94,7 +94,7 @@ def test_terminus_episode_budget_thresholds():
     assert notice("obs", used=1, budget=0) == ""
     assert notice("obs", used=0, budget=8_192) == ""
     assert notice("obs", budget - 24_577, budget) == ""
-    assert notice(confirmation, budget - 24_576, budget) == ""
+    assert notice("Terminal output\n" + confirmation + "\n", budget - 24_576, budget) == ""
     assert notice("obs", budget - 24_576, budget).startswith(warning)
     assert notice("obs", budget - 24_575, budget).startswith(status)
     assert notice("obs", budget - 8_193, budget).startswith(status)
@@ -122,7 +122,8 @@ async def test_terminus_rollout_budget_notices(monkeypatch, tmp_path, evaluation
         chat = Chat(llm)
         for observation in ("task", "first observation", "next observation"):
             await chat.chat(observation)
-        return SimpleNamespace(exception_info=None, verifier_result=None)
+        trial.agent.trace.exit_status = "TurnLimit"
+        return SimpleNamespace(exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 1.0}))
 
     monkeypatch.setattr(Trial, "run", run)
     task = make_task(tmp_path)
@@ -140,6 +141,8 @@ async def test_terminus_rollout_budget_notices(monkeypatch, tmp_path, evaluation
             sampling_params={},
         )
     )
+    assert result.samples[-1].metadata["submitted"] is False
+    assert result.samples[-1].reward == float(evaluation)
     history = tokenizer.decode(result.samples[-1].tokens)
     assert "next observation" in history
     label = "[Harness notice, not terminal output]"
@@ -202,12 +205,10 @@ async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
     await agent._llm.session._compact()
     session = agent._llm.session
     assert agent.trace.n_compactions == 2
-    assert session.messages == session.original_messages + [{"role": "user", "content": "Progress summary:\n"}]
+    assert session.messages[-1]["content"] == "keep this observation" * 800
+    assert any(message["role"] == "assistant" for message in session.messages)
+    assert agent.trace.critic_memory_exact
     assert agent.trace.segment_metadata(len(agent.trace.segments) - 1)["summary_span"] is not None
-    calls = len(agent.trace.calls)
-    await session._compact()
-    assert len(agent.trace.calls) == calls
-    assert agent.trace.n_compactions == 2
 
 
 @pytest.mark.parametrize("salvage", [True, False])
@@ -321,7 +322,10 @@ async def test_terminus_observations_preserve_tmux_output(tmp_path):
     try:
         agent = MilesTerminus2(logs_dir=tmp_path, model_name="Qwen/Qwen3.5-9B", parser_name="xml")
         agent.bind(tokenizer=Tokenizer(), decode=None, config=TerminalConfig())
-        agent._session = SimpleNamespace(_session_name=target, _user=None, environment=LocalEnvironment())
+        from agentic_critic.terminus_tmux import TerminusTmuxEnvironment
+        terminal = TerminusTmuxEnvironment(LocalEnvironment(), target)
+        terminal.server, terminal.pane = tmux("display-message", "-p", "#{pid} #{pane_pid}").split()
+        agent._session = SimpleNamespace(_session_name=target, _user=None, environment=terminal)
         agent._previous_pane = None
         first = await agent._observe_terminal()
         assert first == "Current Terminal Screen:\n" + tmux("capture-pane", "-p", "-t", target)
@@ -429,3 +433,72 @@ async def test_terminus_terminal_exit_preserves_episode_and_infrastructure_failu
     recorded = json.loads((tmp_path / "easyppo-trajectory.json").read_text())
     assert recorded["trace"]["generated_tokens"] == context.n_output_tokens > 0
     assert sum(sum(part.loss_mask) for part in agent.trace.segments) == context.n_output_tokens
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+async def test_training_xml_rejects_before_first_action_and_after_five_unusable_turns(monkeypatch, tmp_path, evaluation):
+    from unittest.mock import AsyncMock
+
+    from harbor.llms.base import LLMResponse
+    from agentic_critic.harbor_terminus import MilesTerminus2
+    from agentic_critic.terminal_env import EpisodeLimit
+
+    agent = MilesTerminus2(logs_dir=tmp_path, model_name="Qwen/Qwen3.5-9B", parser_name="xml")
+    agent.bind(tokenizer=Tokenizer(), decode=None, config=TerminalConfig(), evaluation=evaluation)
+    query = AsyncMock()
+    monkeypatch.setattr(agent, "_query_llm", query)
+    async def turn(text):
+        query.return_value = LLMResponse(content=text)
+        return await agent._handle_llm_interaction(None, "task")
+
+    warning = "<response><commands>pwd</commands></response>"
+    action = '<response><commands><keystrokes duration="1.0">pwd\n</keystrokes></commands></response>'
+    assert "Commands section has text but no <keystrokes> elements" in (await turn(warning))[2]
+    if evaluation:
+        assert "ERROR:" in (await turn("invalid"))[2]
+    else:
+        with pytest.raises(EpisodeLimit, match="StrictOpening"):
+            await turn("invalid")
+    for _ in range(2):
+        assert (await turn(action))[0]
+        for _ in range(4):
+            await turn(warning)
+    if evaluation:
+        await turn(warning)
+        await turn("invalid")
+    else:
+        with pytest.raises(EpisodeLimit, match="UnusableTurnLimit"):
+            await turn(warning)
+
+
+@pytest.mark.parametrize("task_timeout,expected", [(900, 7200), (12000, 12000), (None, None)])
+async def test_tb21_timeout_resolved_by_harbor(monkeypatch, tmp_path, task_timeout, expected):
+    from harbor.trial.trial import Trial
+    from agentic_critic.harbor_terminal import run_trial
+    from tests.agentic_critic.test_terminal_data import make_task
+
+    task = make_task(tmp_path)
+    if task_timeout is not None:
+        with (task / "task.toml").open("a") as f:
+            f.write(f"[agent]\ntimeout_sec = {task_timeout}\n")
+
+    class ConfigChecked(Exception):
+        pass
+
+    async def inspect(trial):
+        from harbor.verifier.factory import VerifierFactory
+        from harbor.verifier.verifier import Verifier
+
+        verifier = VerifierFactory.create_verifier_from_config(
+            trial.config.verifier, task=trial.task, trial_paths=trial.paths, environment=trial.agent_environment,
+        )
+        assert type(verifier) is Verifier
+        assert trial.config.agent.override_timeout_sec == expected
+        assert trial.agent_timeout_sec == expected
+        raise ConfigChecked
+
+    monkeypatch.setattr(Trial, "run", inspect)
+    with pytest.raises(ConfigChecked):
+        await run_trial(task_path=task, trials_dir=tmp_path / "trials", environment="docker",
+                        task_metadata={"dataset": "terminal-bench-2.1"}, tokenizer=Tokenizer(),
+                        decode=None, config=TerminalConfig(), agent_protocol="terminus-2", evaluation=True)
