@@ -45,7 +45,7 @@ class ScriptArgs(async_ppo.ScriptArgs):
     use_rollout_logprobs: bool = True
     compact_threshold: int = 16384
     summary_tokens: int = 6144
-    max_tokens_per_gpu: int = 120 * 1024
+    max_tokens_per_gpu: int = 180 * 1024
     critic_max_tokens_per_gpu: int = 250 * 1024
     score_centering_candidates: int = 32
     score_centering_recompute_loss: bool = False
