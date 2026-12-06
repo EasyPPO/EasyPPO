@@ -53,7 +53,7 @@ class ScriptArgs(async_ppo.ScriptArgs):
     max_context_tokens: int = 32768
     max_new_tokens: int = 8192
     max_steps: int = 120
-    actor_lr: float = 3e-6
+    actor_lr: float = 2e-6
     weight_decay: float = 0
     seed: int = 42
     sglang_mem_fraction_static: float = 0.92
