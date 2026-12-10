@@ -362,6 +362,56 @@ def test_checkpoint_holds_volume_lock_until_finalized(actor_module, monkeypatch,
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+@pytest.mark.parametrize("fail_stage", ["save", "finalize"])
+def test_async_checkpoint_releases_volume_lock_on_failure(actor_module, monkeypatch, tmp_path, fail_stage):
+    import fcntl
+
+    from miles.backends.megatron_utils import model as megatron
+
+    mount = tmp_path / "volume"
+    lock = tmp_path / "volume.lock"
+    monkeypatch.setenv("MILES_VOLUME_IO_ROOT", str(mount))
+    monkeypatch.setenv("MILES_VOLUME_IO_LOCK", str(lock))
+    worker = _worker(actor_module, "critic", asleep=False)
+    worker.args = Namespace(
+        async_save=True,
+        save=str(mount / "critic"),
+        save_hf=None,
+        debug_rollout_only=False,
+        custom_megatron_post_save_hook_path=None,
+        offload_train=False,
+        ci_test=False,
+    )
+    worker.model = worker.optimizer = worker.opt_param_scheduler = worker.snapshot_publisher = None
+    monkeypatch.setattr(megatron, "get_args", lambda: worker.args)
+    monkeypatch.setattr(megatron, "should_disable_forward_pre_hook", lambda _: False)
+    monkeypatch.setattr(megatron, "is_lora_model", lambda _: False)
+
+    if fail_stage == "save":
+        def boom(*_args, **_kwargs):
+            raise OSError("disk full during save")
+
+        monkeypatch.setattr(megatron, "save_checkpoint", boom)
+        monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda **_kwargs: None)
+        with pytest.raises(OSError, match="disk full during save"):
+            worker.save_model(1)
+    else:
+        monkeypatch.setattr(megatron, "save_checkpoint", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda **_kwargs: None)
+        worker.save_model(1)
+
+        def boom_finalize(**_kwargs):
+            raise OSError("writer shard failure")
+
+        monkeypatch.setattr(actor_module, "maybe_finalize_async_save", boom_finalize)
+        with pytest.raises(OSError, match="writer shard failure"):
+            worker.finish_async_checkpoint()
+
+    assert worker._pending_checkpoint_access is None
+    with lock.open("a") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 @pytest.mark.parametrize("asleep", [False, True])
 def test_update_weights_only_uses_temporary_process_groups_when_asleep(actor_module, monkeypatch, asleep):
     """Weight update reloads and destroys temporary process groups only when the model is offloaded."""

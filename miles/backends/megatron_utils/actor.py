@@ -476,10 +476,12 @@ class MegatronTrainRayActor(TrainRayActor):
         if not self.args.async_save:
             return
 
-        maybe_finalize_async_save(blocking=True)
-        if self._pending_checkpoint_access is not None:
-            self._pending_checkpoint_access.close()
-            self._pending_checkpoint_access = None
+        try:
+            maybe_finalize_async_save(blocking=True)
+        finally:
+            if self._pending_checkpoint_access is not None:
+                self._pending_checkpoint_access.close()
+                self._pending_checkpoint_access = None
 
     @with_logs
     @timer
@@ -927,21 +929,31 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if self.args.async_save:
             self._pending_checkpoint_access = ExitStack()
-        save(
-            rollout_id,
-            self.model,
-            self.optimizer,
-            self.opt_param_scheduler,
-            snapshot_publisher=self.snapshot_publisher,
-            async_checkpoint_access=self._pending_checkpoint_access,
-        )
+        try:
+            save(
+                rollout_id,
+                self.model,
+                self.optimizer,
+                self.opt_param_scheduler,
+                snapshot_publisher=self.snapshot_publisher,
+                async_checkpoint_access=self._pending_checkpoint_access,
+            )
 
-        if self.args.save_hf is not None and self.role == "actor":
-            assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
-            save_hf_model(self.args, rollout_id, self.model, publisher=self.snapshot_publisher)
+            if self.args.save_hf is not None and self.role == "actor":
+                assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
+                save_hf_model(self.args, rollout_id, self.model, publisher=self.snapshot_publisher)
 
-        if force_sync or self.args.custom_megatron_post_save_hook_path is not None:
-            self._finalize_pending_async_save()
+            if force_sync or self.args.custom_megatron_post_save_hook_path is not None:
+                self._finalize_pending_async_save()
+        except BaseException:
+            if self._pending_checkpoint_access is not None:
+                try:
+                    self._finalize_pending_async_save()
+                finally:
+                    if self._pending_checkpoint_access is not None:
+                        self._pending_checkpoint_access.close()
+                        self._pending_checkpoint_access = None
+            raise
 
         if self.args.custom_megatron_post_save_hook_path is not None and dist.get_rank() == 0:
             from megatron.training.checkpointing import get_checkpoint_name

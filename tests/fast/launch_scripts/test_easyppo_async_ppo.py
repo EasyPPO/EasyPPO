@@ -379,7 +379,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
                 "--actor-num-nodes": train_nodes, "--critic-num-nodes": train_nodes,
                 "--actor-num-gpus-per-node": trainer_gpus, "--critic-num-gpus-per-node": trainer_gpus,
                 "--rollout-num-gpus": rollout, "--eval-num-gpus": eval_gpus, "--eval-interval": 10, "--save-interval": 1, "--max-keep": 2}
-    assert "--use-checkpoint-opt-param-scheduler" in args
+    assert {"--use-checkpoint-opt-param-scheduler", "--async-save", "--use-persistent-ckpt-worker"} <= set(args)
     for flag, value in expected.items():
         assert args.count(flag) == 1 and args[args.index(flag) + 1] == str(value)
     encoded = args[args.index("--eval-config") + 1].removeprefix("base64:")
@@ -407,13 +407,14 @@ def test_terminus_score_centering(monkeypatch, tmp_path, mode, enabled):
 
     backend = _recording_backend(monkeypatch, _recipe)
     monkeypatch.setattr(sys, "argv", [
-        "run", "--no-use-distributed-post", "--score-centering" if enabled else "--no-score-centering", "--tasks-dir", str(tmp_path), "--model-dir", str(tmp_path),
+        "run", "--no-async-save", "--no-use-distributed-post", "--score-centering" if enabled else "--no-score-centering", "--tasks-dir", str(tmp_path), "--model-dir", str(tmp_path),
         "--output-dir", str(tmp_path), "--prompt-data", "train.jsonl", "--eval-data", "eval.jsonl",
     ])
     terminus_ppo.main(mode)
     invocation, = backend.training
     args = shlex.split(invocation["train_args"])
     assert "--use-distributed-post" not in args
+    assert "--async-save" not in args and "--use-persistent-ckpt-worker" not in args
     if not enabled:
         assert "--score-centering-is" not in args and "--rollout-top-logprobs-num" not in args
         return

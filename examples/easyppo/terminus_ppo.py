@@ -117,7 +117,7 @@ def main(default_mode=None):
     parser.add_argument("--run-id", help="Reuse the same ID and output directory to resume.")
     parser.add_argument("--max-keep", type=int, default=ScriptArgs.max_keep, help="Keep this many complete PPO checkpoints; 0 keeps all.")
     parser.add_argument("--save-interval", type=int, default=ScriptArgs.save_interval, help="Rollout batches between complete checkpoints.")
-    parser.add_argument("--async-save", action="store_true", help="Use Megatron background checkpoint writers.")
+    parser.add_argument("--async-save", action=argparse.BooleanOptionalAction, default=True, help="Use Megatron background checkpoint writers.")
     parser.add_argument("--checkpoint-commit-hook", help="Commit shared checkpoint and eval snapshot storage.")
     parser.add_argument("--trials-dir", default="", help="Optional separate location for live trial logs.")
     parser.add_argument("--model-dir", required=True)
