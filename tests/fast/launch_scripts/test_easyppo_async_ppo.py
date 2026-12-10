@@ -392,7 +392,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     for flag, value in {"--critic-context-mode": mode, "--critic-num-steps-per-rollout": "8",
                         "--sglang-attention-backend": flash, "--linear-attention-backend": "fla",
                         "--terminal-environment": "modal", "--terminal-agent-protocol": "terminus-2",
-                        "--terminal-compact-threshold": "16384", "--terminal-max-total-tokens": "102400",
+                        "--terminal-compact-threshold": "24576", "--terminal-max-total-tokens": "102400",
                         "--terminal-max-steps": "250",
                         "--terminal-max-context-tokens": "32768", "--rollout-max-context-len": "32768",
                         "--terminal-compaction": "summary", "--terminal-summary-tokens": "6144", "--n-samples-per-eval-prompt": "5",

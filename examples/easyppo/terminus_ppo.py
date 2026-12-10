@@ -43,7 +43,7 @@ class ScriptArgs(async_ppo.ScriptArgs):
     max_keep: int = 3
     actor_lr_warmup_iters: int = 0
     use_rollout_logprobs: bool = True
-    compact_threshold: int = 16384
+    compact_threshold: int = 24576
     summary_tokens: int = 6144
     max_tokens_per_gpu: int = 180 * 1024
     critic_max_tokens_per_gpu: int = 250 * 1024
