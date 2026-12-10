@@ -13,6 +13,7 @@ from miles.backends.training_utils.loss.hub.opd import apply_opd_kl_to_advantage
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.audit_utils.event_logger.logger import get_event_logger, is_event_logger_initialized
 from miles.utils.audit_utils.event_logger.models import TrainAdvantageComputationEvent
+from miles.utils.distributed_utils import distributed_masked_whiten
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.types import RolloutBatch
 
@@ -30,6 +31,8 @@ def _detach_rollout_tensor_list(rollout_data: RolloutBatch, key: str) -> list[to
 def compute_advantages_and_returns(
     args: Namespace,
     rollout_data: RolloutBatch,
+    *,
+    defer_normalization: bool = False,
 ) -> None:
     """Compute advantages and returns in-place based on `args.advantage_estimator`.
 
@@ -47,6 +50,7 @@ def compute_advantages_and_returns(
     actor pass.
 
     Args:
+        defer_normalization: Leave whitening to the actor after its loss weights are known.
         args: Configuration specifying estimator type, KL coefficient,
             normalization settings, and other hyperparameters.
         rollout_data: Dict containing input lists ("log_probs", "ref_log_probs",
@@ -120,32 +124,50 @@ def compute_advantages_and_returns(
             student_log_probs=log_probs,
         )
 
-    if args.normalize_advantages:
+    if args.normalize_advantages and not defer_normalization:
         advantages = normalize_advantages(args, advantages, loss_masks, total_lengths, response_lengths, max_seq_lens)
 
     rollout_data["advantages"] = advantages
     rollout_data["returns"] = returns
 
 
-def scale_ppo_advantages_to_prompt_mean(rollout_data: RolloutBatch) -> None:
+def prepare_actor_loss(args: Namespace, rollout_data: RolloutBatch) -> None:
+    """Apply actor masks, deferred whitening and prompt weighting in objective order."""
+    filter_truncated = getattr(args, "filter_truncated_in_actor_loss", False)
+    if filter_truncated:
+        drop_truncated_samples_from_actor_loss(rollout_data)
+    if "advantages" not in rollout_data:
+        return  # Intermediate pipeline stage.
+    normalize = args.compute_advantages_and_returns and args.normalize_advantages
+    if getattr(args, "ppo_prompt_mean", False):
+        scale_ppo_advantages_to_prompt_mean(rollout_data, normalize=normalize)
+    elif filter_truncated and normalize:
+        rollout_data["advantages"] = normalize_advantages(
+            args, rollout_data["advantages"], rollout_data["loss_masks"], rollout_data["total_lengths"],
+            rollout_data["response_lengths"], rollout_data.get("max_seq_lens"),
+        )
+
+
+def scale_ppo_advantages_to_prompt_mean(rollout_data: RolloutBatch, *, normalize: bool = False) -> None:
     """Scale after actor masking, before microbatching. The critic keeps its own token mean."""
     advantages = rollout_data["advantages"]
     masks = rollout_data["loss_masks"]
     groups = rollout_data["prompt_group_ids"]
     # A compacted episode can span several rows. Preserve the global token
     # denominator used by Megatron and sum effective row lengths per prompt.
-    stats = torch.stack(
-        [
-            torch.stack((mask.sum(), (adv.ne(0) & mask.bool()).any().long()))
-            for adv, mask in zip(advantages, masks, strict=True)
-        ]
-    ).tolist()
+    counts = torch.stack([mask.sum() for mask in masks])
+    active_counts = counts
+    if not normalize:
+        # With raw advantages a zero-signal row contributes only to Megatron's
+        # denominator. Whitening can give those same tokens a nonzero advantage.
+        signal = torch.stack([(adv.ne(0) & mask.bool()).any() for adv, mask in zip(advantages, masks, strict=True)])
+        active_counts = counts * signal
     denominator = 0
     active_tokens = Counter()
-    for group, (count, active) in zip(groups, stats, strict=True):
+    for group, (count, active_count) in zip(groups, torch.stack((counts, active_counts), dim=1).tolist(), strict=True):
         denominator += count
-        if active and count:
-            active_tokens[int(group)] += count
+        if active_count:
+            active_tokens[int(group)] += active_count
 
     dp = get_parallel_state().effective_dp
     if dp.size > 1:
@@ -159,15 +181,20 @@ def scale_ppo_advantages_to_prompt_mean(rollout_data: RolloutBatch) -> None:
 
     if active_tokens:
         scales = {g: denominator / (len(active_tokens) * count) for g, count in active_tokens.items()}
-        rollout_data["advantages"] = [adv * scales.get(int(g), 1.0) for g, adv in zip(groups, advantages, strict=True)]
+        row_scales = [scales.get(int(group), 1.0) for group in groups]
+        if normalize:
+            # D is common to all weights, so these masks also give the prompt-equal
+            # population moments. Count every unmasked token, including exact zeros.
+            weights = torch.cat([mask * scale for mask, scale in zip(masks, row_scales, strict=True)])
+            whitened = distributed_masked_whiten(torch.cat(advantages), weights, dp.group, unbiased=False, epsilon=1e-20)
+            advantages = whitened.split([adv.numel() for adv in advantages])
+        rollout_data["advantages"] = [adv * scale for adv, scale in zip(advantages, row_scales, strict=True)]
 
 
 def drop_truncated_samples_from_actor_loss(rollout_data: RolloutBatch) -> None:
     """EasyPPO actor-only overlong filtering: zero the loss mask of every truncated sample.
 
-    Call it after advantages are computed (and whitened) and after the critic
-    has trained, so truncated samples still shape both; from here on they
-    contribute nothing to the actor loss or to its token normalizer.
+    Apply after returns are computed and before actor-only whitening and loss reduction.
     """
     rollout_data["loss_masks"] = [
         torch.zeros_like(loss_mask) if truncated else loss_mask
@@ -184,6 +211,7 @@ def _count_loss_tokens(args: Namespace, loss_masks: list[torch.Tensor]) -> torch
     """
     exact_count = (
         getattr(args, "filter_truncated_in_actor_loss", False)
+        or (getattr(args, "ppo_prompt_mean", False) and args.loss_type != "value_loss")
         or getattr(args, "critic_return_std_floor", None) is not None
     )
     if exact_count:

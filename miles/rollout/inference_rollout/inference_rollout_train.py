@@ -7,7 +7,7 @@ import sglang_router
 from packaging.version import parse
 from tqdm import tqdm
 
-from miles.rollout.base_types import RolloutFnTrainOutput, stamp_kv_cache_namespace
+from miles.rollout.base_types import RolloutFnTrainOutput, stamp_train_kv_cache_namespaces
 from miles.rollout.filter_hub.base_types import MetricGatherer
 from miles.rollout.filter_hub.common_filters import apply_preput_filters
 from miles.rollout.generate_utils.prefill_logprobs import recompute_samples_rollout_logprobs_via_prefill
@@ -128,7 +128,7 @@ async def generate_rollout_async(
     failure = None
     if fixed_batch:
         samples = data_source(target_data_size)
-        stamp_kv_cache_namespace(samples, namespace=kv_cache_namespace)
+        stamp_train_kv_cache_namespaces(samples, namespace=kv_cache_namespace)
         scheduler.on_submit(samples)
         pendings.update(submit_generate_tasks(state, samples, scheduler.sample_done_callback))
     while len(data) < target_data_size:
@@ -137,7 +137,7 @@ async def generate_rollout_async(
         while not fixed_batch and scheduler.has_capacity(pending_groups=len(pendings), group_budget=target_data_size - len(data)):
             # get samples from the buffer and submit the generation requests.
             samples = data_source(args.over_sampling_batch_size)
-            stamp_kv_cache_namespace(samples, namespace=kv_cache_namespace)
+            stamp_train_kv_cache_namespaces(samples, namespace=kv_cache_namespace)
             scheduler.on_submit(samples)
             pendings.update(submit_generate_tasks(state, samples, scheduler.sample_done_callback))
 

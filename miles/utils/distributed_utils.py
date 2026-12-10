@@ -108,6 +108,8 @@ def distributed_masked_whiten(
     process_group: dist.ProcessGroup | None = None,
     shift_mean: bool = True,
     epsilon: float = 1e-8,
+    *,
+    unbiased: bool = True,
 ):
     """
     Performs whitening on a tensor using global statistics from all participating GPUs.
@@ -123,43 +125,48 @@ def distributed_masked_whiten(
                       If None, uses the default world group.
         shift_mean (bool): If True, the output is zero-mean. Defaults to True.
         epsilon (float): A small value for numerical stability.
+        unbiased (bool): Apply the sample-variance correction for a binary mask.
+            Set False for population moments with fractional token weights.
 
     Returns:
         torch.Tensor: The locally whitened tensor using global statistics.
     """
-    # Calculate local intermediate statistics
-    local_sum = (values * mask).sum()
-    local_sum_sq = ((values**2) * mask).sum()
-    local_mask_sum = mask.sum()
-
-    stats_tensor = torch.tensor(
-        [local_sum, local_sum_sq, local_mask_sum],
-        device=values.device,
-        dtype=torch.float32,
-    )
-
-    # Aggregate via all_reduce within the DP group
-    GeneralPGUtil.create(process_group).all_reduce(stats_tensor, process_group, op=dist.ReduceOp.SUM)
-
-    # Calculate global stats from aggregated results
-    global_sum, global_sum_sq, global_mask_sum = stats_tensor
-
-    if global_mask_sum.item() == 0:
+    # Mask before squaring: a large excluded advantage must not overflow
+    # and poison the reduction through inf * 0.
+    active = mask != 0
+    # Fractional prompt weights require enough precision in both the weighted
+    # sum and its mass to center even a batch with a large common offset.
+    stat_dtype = torch.float32 if unbiased else torch.float64
+    observed = values.masked_fill(~active, 0).to(stat_dtype)
+    stats = [(observed * mask).sum(), mask.sum(dtype=stat_dtype)]
+    if unbiased:
+        stats.append((observed.square() * mask).sum())
+    totals = torch.stack(stats)
+    pg = GeneralPGUtil.create(process_group)
+    pg.all_reduce(totals, process_group, op=dist.ReduceOp.SUM)
+    mass = totals[1].item()
+    if mass == 0:
         raise ValueError("The global mask sum across all participating GPUs is zero.")
 
-    global_mean = global_sum / global_mask_sum
-    global_mean_sq = global_sum_sq / global_mask_sum
-    global_var = global_mean_sq - global_mean**2
+    mean = totals[0] / mass
+    if unbiased:
+        variance = totals[2] / mass - mean.square()
+        if mass >= 2:
+            variance *= mass / (mass - 1)
+    else:
+        # Center first to retain small within-batch differences around a large mean.
+        variance = ((observed - mean).masked_fill(~active, 0).square() * mask).sum()
+        pg.all_reduce(variance, process_group, op=dist.ReduceOp.SUM)
+        variance /= mass
 
-    # Bessel's correction for unbiased estimate
-    if global_mask_sum.item() >= 2:
-        bessel_correction = global_mask_sum / (global_mask_sum - 1)
-        global_var = global_var * bessel_correction
-
-    # Whiten local data using global stats
-    whitened_values = (values - global_mean) * torch.rsqrt(global_var + epsilon)
+    centered = values - mean if unbiased else values.to(stat_dtype) - mean
+    denominator = variance.clamp_min(0) + epsilon
+    inv_std = denominator.rsqrt()
+    if epsilon == 0:
+        inv_std = torch.where(denominator > 0, inv_std, 0)
+    whitened_values = centered * inv_std
 
     if not shift_mean:
-        whitened_values += global_mean
+        whitened_values += mean
 
-    return whitened_values
+    return whitened_values.to(values.dtype) if values.is_floating_point() else whitened_values

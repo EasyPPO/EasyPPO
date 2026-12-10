@@ -18,6 +18,7 @@ from agentic_critic.terminus_tmux import TerminusTmuxEnvironment
 
 
 ETL_SMOKE_TASK_ID = "task_002307_b945c419"
+_CONFIRMATION_PROMPT = "Are you sure you want to mark the task as complete?"
 
 
 class _TerminusSession(TerminalAgent):
@@ -34,13 +35,12 @@ class _TerminusSession(TerminalAgent):
     def _summary_request(self):
         request = super()._summary_request()
         request[-1]["content"] += (
-            " This turn is a handoff to another agent. Describe the current terminal state "
-            "and distinguish completed work from proposed next steps. Pause the terminal XML protocol "
-            "for this reply and write the handoff in plain text."
+            " Describe the current terminal state in those four sections. "
+            "Pause the terminal XML protocol for this reply and write the handoff in plain text."
         )
         return request
 
-    def _summary_resume(self, summary: str) -> list[dict] | None:
+    def _summary_resume(self, summary: str, *, token_limit: int) -> list[dict] | None:
         # SGLang can include Qwen's reasoning and EOS in its text response.
         visible = summary.partition("<|im_end|>")[0].partition("<|endoftext|>")[0]
         if self.options.enable_thinking and self.trace.calls[-1]["finish_reason"] == "length" and "</think>" not in visible:
@@ -52,7 +52,7 @@ class _TerminusSession(TerminalAgent):
             parsed = _TerminusXMLParser().parse_response(visible)
             if not parsed.error and (parsed.analysis or parsed.plan):
                 visible = "\n".join(filter(None, (parsed.analysis, parsed.plan)))
-        return super()._summary_resume(visible)
+        return super()._summary_resume(visible, token_limit=token_limit)
 
     def _record_completion(self, messages, prompt, result, *, kind):
         if result.finish_reason == "length" and not result.tokens:
@@ -126,7 +126,7 @@ class MilesTerminalLLM(BaseLLM):
     def _episode_budget_notice(self, prompt: str, used: int, budget: int) -> str:
         if not self._episode_budget_notices or budget <= 0 or used <= 0:
             return ""
-        if "Are you sure you want to mark the task as complete?" in prompt:
+        if _CONFIRMATION_PROMPT in prompt:
             return ""
         left = max(0, budget - used)
         due = {threshold for threshold in (24 * 1024, 8 * 1024) if left <= threshold}
@@ -166,7 +166,12 @@ class MilesTerminalLLM(BaseLLM):
             if not session.original_messages:
                 session.original_messages = messages.copy()
             session.messages = messages
-            await session._compact()
+            # Keep Harbor's confirmation question visible when there is room to answer.
+            if _CONFIRMATION_PROMPT not in prompt or (
+                len(session._prompt(session.messages)) + min(1024, session.options.max_new_tokens)
+                > session.options.max_context_tokens
+            ):
+                await session._compact()
             notice = self._episode_budget_notice(prompt, session.trace.generated_tokens, session.options.max_total_tokens)
             if notice:
                 last = session.messages[-1]
@@ -215,6 +220,7 @@ class MilesTerminus2(Terminus2):
         await super().setup(terminal)
         await terminal.bind()
         self._session._TMUX_SEND_KEYS_MAX_COMMAND_LENGTH = min(self._session._TMUX_SEND_KEYS_MAX_COMMAND_LENGTH, 4000)
+        self._session._paste_key = terminal.track_pastes(self._session._paste_key)
         self._previous_pane = None
         self._session.get_incremental_output = self._observe_terminal
 
@@ -254,8 +260,8 @@ fi
         if mode == "new":
             screen, output = output.split(separator + "\n", 1)
         scrolled = previous is not None and int(history) > previous[0]
-        note = terminal.finish_observation(output, screen, incremental=mode == "new", scrolled=scrolled)
-        return f"{label}:\n{output}{note}"
+        output = terminal.finish_observation(output, screen, incremental=mode == "new", scrolled=scrolled)
+        return f"{label}:\n{output}"
 
     async def _run_agent_loop(self, *args, **kwargs):
         # Harbor's run() also dumps the complete trajectory in its finally block.

@@ -35,7 +35,7 @@ from miles.rollout.base_types import (
     RolloutFnTrainInput,
     RolloutFnTrainOutput,
     compute_kv_cache_namespace,
-    stamp_kv_cache_namespace,
+    stamp_train_kv_cache_namespaces,
 )
 from miles.rollout.fully_async_data_buffer import (
     DataBuffer,
@@ -163,7 +163,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
 
     def _submit_one_group(self) -> asyncio.Task:
         samples = [self._retry_buffer.popleft()] if self._retry_buffer else self.data_source.get_samples(1)
-        stamp_kv_cache_namespace(samples, namespace=self._curr_kv_cache_namespace)
+        stamp_train_kv_cache_namespaces(samples, namespace=self._curr_kv_cache_namespace)
         self._scheduler.on_submit(samples)
         [prompt_group] = samples
         task = asyncio.create_task(self._generate_group(prompt_group))

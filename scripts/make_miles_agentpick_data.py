@@ -20,10 +20,16 @@ from huggingface_hub import hf_hub_download
 from make_miles_terminal_data import TERMINAL_RUNTIME_LAYER, task_records, write_jsonl
 
 _DATASET = "Fzz1/tb-training-mix-agentpick"
-_REVISION = "6e3e6c8a01d84f06b9f18f61782170f4801d5330"
-_ARCHIVES = {
+_BASE_REVISION = "6e3e6c8a01d84f06b9f18f61782170f4801d5330"
+_REVISION = "e9387749c747e365b77cdf600ed5d5dd5cc9d487"
+_BASE_ARCHIVES = {
     "clean": "4f705d011b5d8e47174d9176a951f3b496a6d3b6aa45c352acccd64e8d3d9298",
     "calibforge_clean": "57d806342919d0a8444392edc79c88657210048f310cccff81e3ac76e7bc40c8",
+}
+
+_ARCHIVES = {
+    "clean": "88e07ec2da5c30ebe7b580179546c0eea5d4dd6944f21cf682f9abf553d63fc8",
+    "calibforge_clean": "7b7fad710dd9a5b14e51b396dab14f23880dbe53308c2db0f51c970d37e3fb25",
 }
 
 _RELEASE_REPO = "andylizf/TerminalWorld-Seeds-Clean"
@@ -32,36 +38,39 @@ _RELEASE_ID = "3c67194ede7c8a88dee4e21b42ad39c9b5365bcf70868c60f599e32d717c8876"
 _RELEASE_TAR_SHA256 = "1b432b47d59fca9625a2497c93edfcd7723dae467b5e7eab09613463ee2e9cdd"
 
 
-def selected_tasks():
+def _source_file(revision, name, archive_dir):
+    if archive_dir is not None:
+        return archive_dir / revision / name
+    return Path(hf_hub_download(_DATASET, name, repo_type="dataset", revision=revision))
+
+
+def selected_tasks(archive_dir=None):
     """List the historical training population from upstream split metadata."""
-    path = hf_hub_download(_DATASET, "metadata/split_assignment.tsv", repo_type="dataset", revision=_REVISION)
+    path = _source_file(_BASE_REVISION, "metadata/split_assignment.tsv", archive_dir)
     with open(path, encoding="utf-8", newline="") as stream:
         rows = [
             {key: row[key] for key in ("task_id", "corpus", "split")}
             for row in csv.DictReader(stream, delimiter="\t")
-            if row["split"] in _ARCHIVES and row["corpus"] != "SMITH" and row["task_id"] != "tw_14495"
+            if row["split"] in _ARCHIVES and row["corpus"] != "SMITH" and row["task_id"] not in {"tw_14495", "tw_733601"}
         ]
-    if len(rows) != 543 or len({row["task_id"] for row in rows}) != 543:
-        raise ValueError("Expected 543 unique tasks in the pinned AgentPick selection")
+    if len(rows) != 542 or len({row["task_id"] for row in rows}) != 542:
+        raise ValueError("Expected 542 unique tasks in the pinned AgentPick selection")
     return rows
 
 
-def list_tasks(seed):
-    rows = selected_tasks()
+def list_tasks(seed, archive_dir=None):
+    rows = selected_tasks(archive_dir)
     random.Random(seed).shuffle(rows)
     for row in rows:
         print(json.dumps(row))
 
 
-def _extract(root, split, ids, archive_dir):
+def _extract(root, split, ids, archive_dir, revision):
     filename = f"tasks-{split}.tar"
-    archive = (
-        archive_dir / filename
-        if archive_dir
-        else Path(hf_hub_download(_DATASET, f"data/{filename}", repo_type="dataset", revision=_REVISION))
-    )
+    archive = _source_file(revision, f"data/{filename}", archive_dir)
+    digests = _ARCHIVES if revision == _REVISION else _BASE_ARCHIVES
     with archive.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != _ARCHIVES[split]:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digests[split]:
             raise ValueError(f"Unexpected archive digest for {filename}")
     with tarfile.open(archive) as tar:
         for member in tar:
@@ -91,7 +100,7 @@ def _configure_task(task, resources):
     _configure_harbor(task, resources)
 
 
-def _configure_harbor(task, resources, *, run_as_root=False):
+def _configure_harbor(task, resources):
     config = task / "task.toml"
     document = tomlkit.parse(config.read_text() if config.exists() else "")
     # SWE-Rebench packages publish resource fields at the TOML root.
@@ -112,14 +121,11 @@ def _configure_harbor(task, resources, *, run_as_root=False):
     env["cpus"] = int(resources["req_cpus"])
     env["memory_mb"] = int(resources["req_memory_mb"])
     env["storage_mb"] = int(resources["est_disk_mb"])
-    # csk4gby2 disabled per-task agent budgets at release build time. Neither
-    # pinned parquet has validated_test_timeout_s, so the verifier uses the run default too.
-    for phase, seconds in (("agent", 2000), ("verifier", 600)):
+    for phase, seconds in (("agent", 2400), ("verifier", int(resources.get("validated_test_timeout_s") or 600))):
         if phase not in document:
             document[phase] = tomlkit.table()
         document[phase]["timeout_sec"] = seconds
-        if run_as_root:
-            document[phase]["user"] = "root"
+        document[phase]["user"] = "root"
     # Modal needs its outbound filter enabled when the sandbox is created to change it between phases.
     if env.get("allow_internet") is False or env.get("network_mode") == "no-network":
         env.pop("allow_internet", None)
@@ -129,24 +135,45 @@ def _configure_harbor(task, resources, *, run_as_root=False):
     config.write_text(tomlkit.dumps(document))
 
 
+def _stage_subset(root, selected, archive_dir):
+    """Keep the historical population, preferring validated metadata and clean packages."""
+    packages = {row["task_id"]: (_BASE_REVISION, row["split"]) for row in selected}
+    resources = {}
+    columns = ["task_id", "req_cpus", "req_memory_mb", "est_disk_mb", "protected_paths", "protected_cmds"]
+    for revision, splits in ((_BASE_REVISION, _BASE_ARCHIVES), (_REVISION, (*_ARCHIVES, "repair", "calibforge_repair"))):
+        for split in splits:
+            path = _source_file(revision, f"data/{split}.parquet", archive_dir)
+            parquet = pq.ParquetFile(path)
+            timeout = ["validated_test_timeout_s"] if "validated_test_timeout_s" in parquet.schema_arrow.names else []
+            for row in parquet.read(columns=columns + timeout).to_pylist():
+                task_id = row["task_id"]
+                if task_id in packages:
+                    resources[task_id] = row
+                    if revision == _REVISION and split in _ARCHIVES:
+                        packages[task_id] = (revision, split)
+
+    for revision, split in sorted(set(packages.values())):
+        ids = {task_id for task_id, source in packages.items() if source == (revision, split)}
+        _extract(root, split, ids, archive_dir, revision)
+    return resources, packages
+
+
 def prepare(tasks_dir, archive_dir):
-    selected = selected_tasks()
+    selected = selected_tasks(archive_dir)
     tasks_dir.mkdir(parents=True, exist_ok=True)
     dest = tasks_dir / "agentpick-csk4gby2"
     if dest.exists():
         raise FileExistsError(f"Output already exists: {dest}")
     with tempfile.TemporaryDirectory(dir=tasks_dir) as staging:
         root = Path(staging) / dest.name
-        resources = {}
-        for split in _ARCHIVES:
-            path = hf_hub_download(_DATASET, f"data/{split}.parquet", repo_type="dataset", revision=_REVISION)
-            table = pq.read_table(path, columns=["task_id", "req_cpus", "req_memory_mb", "est_disk_mb", "protected_paths", "protected_cmds"])
-            resources.update({(split, row["task_id"]): row for row in table.to_pylist()})
-            _extract(root, split, {row["task_id"] for row in selected if row["split"] == split}, archive_dir)
+        resources, packages = _stage_subset(root, selected, archive_dir)
         records = []
         for index, row in enumerate(selected):
             task = root / "tasks" / row["task_id"]
-            settings = resources[row["split"], task.name]
+            settings = resources[task.name]
+            if task.name == "software-engineering_20260604_194036_025":
+                for key in ("req_memory_mb", "est_disk_mb"):
+                    settings[key] = max(4096, settings[key])
             _configure_task(task, settings)
             (record,) = task_records(task, dataset=_DATASET, split="train", path_root=Path(staging))
             record["metadata"].update(
@@ -154,14 +181,17 @@ def prepare(tasks_dir, archive_dir):
                 source_split=row["split"],
                 corpus=row["corpus"],
                 source_task_id=row["task_id"],
-                source_revision=_REVISION,
+                source_revision=packages[task.name][0],
             )
             for key in ("protected_paths", "protected_cmds"):
                 entries = json.loads(settings[key] or "[]")
                 if entries:
                     record["metadata"][key] = entries
-            # Both service tasks in the pinned archives exec their argument after setup.
             dockerfile = (task / "environment/Dockerfile").read_text()
+            # The pinned mix uses the final WORKDIR, defaulting to /app, for grading.
+            workdirs = re.findall(r"^WORKDIR[ \t]+(.+)$", dockerfile, flags=re.MULTILINE)
+            record["metadata"]["agentpick_workdir"] = workdirs[-1].strip() if workdirs else "/app"
+            # Both service tasks in the pinned archives exec their argument after setup.
             if 'ENTRYPOINT ["/entrypoint.sh"]' in dockerfile.splitlines():
                 record["metadata"]["modal_task_entrypoint"] = "/entrypoint.sh"
             records.append(record)
@@ -204,7 +234,7 @@ def prepare_release(tasks_dir, archive_dir):
                 target.write_bytes(base64.b64decode(encoded, validate=True))
             (task / "environment/Dockerfile").write_text(metadata["dockerfile"])
             (task / "instruction.md").write_text(row["prompt"])
-            _configure_harbor(task, metadata["resource_inputs"], run_as_root=True)
+            _configure_harbor(task, metadata["resource_inputs"])
             (record,) = task_records(task, dataset=_RELEASE_REPO, split="train", path_root=Path(staging))
             record["metadata"].update(
                 source_index=index,
@@ -230,17 +260,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--tasks-dir", type=Path)
-    mode.add_argument("--list-tasks", action="store_true", help="Print the 543 historical task metadata rows as JSONL.")
+    mode.add_argument("--list-tasks", action="store_true", help="Print the 542 historical task metadata rows as JSONL.")
     parser.add_argument("--published-release", action="store_true", help="Prepare the complete 802-task runbook release.")
     parser.add_argument("--seed", type=int, help="Shuffle seed for --list-tasks.")
     parser.add_argument(
-        "--archive-dir", type=Path, help="Read the selected release tar or the two historical split archives from this directory."
+        "--archive-dir", type=Path, help="Read local dataset snapshots from <dir>/<revision>/{metadata,data}, or release.tar for --published-release."
     )
     args = parser.parse_args()
     if args.list_tasks:
-        if args.archive_dir or args.published_release:
-            parser.error("--archive-dir and --published-release require --tasks-dir")
-        list_tasks(args.seed)
+        if args.published_release:
+            parser.error("--published-release requires --tasks-dir")
+        list_tasks(args.seed, args.archive_dir)
     else:
         if args.seed is not None:
             parser.error("--seed requires --list-tasks")

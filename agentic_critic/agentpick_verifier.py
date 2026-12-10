@@ -260,6 +260,8 @@ class AgentPickVerifier(Verifier):
     async def _grade(self, test_sh):
         command = _pre_grade_command(self.workdir, test_sh, f"tmax-sentinel-{uuid.uuid4().hex}")
         prepared = await self.environment.exec(command=command, user="root", timeout_sec=60)
+        if prepared.return_code == 124:
+            raise RuntimeError("AgentPick pre-grade command timed out")
         if prepared.return_code:
             self.logger.warning("AgentPick pre-grade command failed with status %s", prepared.return_code)
             return VerifierResult(rewards={"reward": 0.0})

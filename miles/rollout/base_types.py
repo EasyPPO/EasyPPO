@@ -3,11 +3,13 @@ from __future__ import annotations
 import abc
 from argparse import Namespace
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from miles.rollout.data_source import DataSource
+from miles.rollout.filter_hub.base_types import iter_samples
 from miles.utils.types import Sample
 
 if TYPE_CHECKING:
@@ -72,6 +74,22 @@ def stamp_kv_cache_namespace(samples: Sample | list[Any], *, namespace: str | No
             stamp_kv_cache_namespace(item, namespace=namespace)
     elif samples.kv_cache_namespace is None:
         samples.kv_cache_namespace = namespace
+
+
+_train_submission_ids = count()
+
+
+def stamp_train_kv_cache_namespaces(groups: list[list[Sample]], *, namespace: str | None) -> None:
+    if namespace is None:
+        return
+    for group in groups:
+        # Resuming a partial group keeps its started siblings' namespace.
+        # A reset/retried group gets a fresh salt even within the same rollout.
+        existing = {s.kv_cache_namespace for s in iter_samples(group) if s.kv_cache_namespace is not None}
+        if len(existing) > 1:
+            raise ValueError("Training prompt group carries conflicting KV cache namespaces")
+        group_namespace = existing.pop() if existing else f"{namespace}:g{next(_train_submission_ids)}"
+        stamp_kv_cache_namespace(group, namespace=group_namespace)
 
 
 # TODO make it frozen

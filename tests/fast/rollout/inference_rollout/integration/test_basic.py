@@ -67,3 +67,26 @@ def test_eval(rollout_env):
     assert len(rewards) == len(samples) == env.args.n_samples_per_eval_prompt
     assert rewards[0] == 1
     assert samples[0] == expected_sample(group_index=None)
+
+
+@pytest.mark.parametrize(
+    "rollout_env",
+    [
+        RolloutEnvConfig(
+            extra_argv=MODULAR_ROLLOUT_BASE_ARGV + extra_argv_for_variant("single_turn")
+            + ["--namespaced-radix-cache", "--rollout-batch-size", "2", "--n-samples-per-prompt", "2", *options]
+        )
+        for options in ([], ["--rollout-no-refill"])
+    ],
+    indirect=True,
+    ids=["refill", "fixed"],
+)
+def test_training_groups_get_distinct_cache_namespaces(rollout_env):
+    output = load_and_call_train(rollout_env.args, rollout_env.data_source)
+    namespaces = []
+    for siblings in output.samples:
+        assert len(siblings) == 2
+        namespace, = {sample.kv_cache_namespace for sample in siblings}
+        assert namespace.startswith("train:-:0:g")
+        namespaces.append(namespace)
+    assert len(set(namespaces)) == 2

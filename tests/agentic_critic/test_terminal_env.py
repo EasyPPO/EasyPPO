@@ -48,7 +48,7 @@ def make_agent(replies, *, config=None, output="ok"):
         }
 
     config = config or TerminalConfig(
-        max_context_tokens=6000, compact_threshold=1200, max_new_tokens=1000, summary_tokens=200
+        max_context_tokens=6000, compact_threshold=2200, max_new_tokens=1000, summary_tokens=200
     )
     agent = TerminalAgent(tokenizer=Tokenizer(), decode=decode, execute=execute, config=config)
     return agent, prompts, commands
@@ -247,7 +247,7 @@ async def test_total_token_limit_includes_summary():
     budget = sum(len(r.tokens) for r in replies)
     config = TerminalConfig(
         max_context_tokens=6000,
-        compact_threshold=1200,
+        compact_threshold=2200,
         max_new_tokens=1000,
         summary_tokens=200,
         max_total_tokens=budget,
@@ -284,3 +284,39 @@ def test_bad_logprobs_fail_before_mutating_trace():
     with pytest.raises(ValueError, match="finite"):
         trace.record([1], Completion([2], [float("nan")], "bad"), kind="action")
     assert not trace.segments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_new_tokens", [500, 4000])
+async def test_summary_handoff_fits_soft_threshold_and_hard_context_reserve(max_new_tokens):
+    config = TerminalConfig(max_context_tokens=8000, compact_threshold=5000, max_new_tokens=max_new_tokens,
+                            summary_tokens=128, max_output_chars=6000)
+    visible = "v" * 2400 + "\n```bash\nprintf '<think>literal</think>'\n```"
+    observation = "before" + "output" * 550 + "\nunique failing line"
+    agent, prompts, _ = make_agent(
+        [completion("<think>hidden</think>" + visible), completion("handoff"), action("submit")],
+        config=config, output=observation,
+    )
+    # The first action needs more than the small action limit in this synthetic
+    # character tokenizer. Seed the already-sampled history at the actual boundary.
+    agent.original_messages = agent._initial_messages("task")
+    agent.messages = agent.original_messages.copy()
+    first = await agent._complete(agent.messages, limit=3000, kind="action")
+    agent.messages += [{"role": "assistant", "content": first.text}, {"role": "user", "content": observation}]
+    current = len(agent._prompt(agent.messages))
+    overhead = len(agent._prompt(agent._summary_request(), kind="summary")) - current
+    trigger = min(config.compact_threshold, config.max_context_tokens - max(max_new_tokens, config.summary_tokens + overhead))
+    await agent._compact()
+    assert agent.messages[-1]["role"] == "user"
+    prompt = agent.messages[-1]["content"]
+    action_excerpt, output_excerpt = prompt.split("Last action:\n")[1].split("\n\nLast observation:\n")
+    assert 0 < len(action_excerpt) <= 2000 and visible.endswith(action_excerpt)
+    assert 0 < len(output_excerpt) <= 4000 and observation.endswith(output_excerpt)
+    assert "hidden" not in prompt
+    assert len(agent._encode(agent.messages)) < min(current, trigger - 1024)
+    await agent._compact()
+    assert agent.trace.n_compactions == 1
+    await agent._complete(agent.messages, limit=100, kind="action")
+    assert len(prompts) == 3 and agent.trace.critic_memory_exact
+    history = Tokenizer().decode([t for segment in agent.trace.critic_segments for t in segment.tokens])
+    assert history.count(visible) == history.count("unique failing line") == 1

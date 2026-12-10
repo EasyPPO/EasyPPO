@@ -37,7 +37,7 @@ def args_for(tmp_path):
         terminal_tasks_dir=str(tmp_path),
         terminal_max_context_tokens=6000,
         terminal_max_new_tokens=1000,
-        terminal_compact_threshold=1200,
+        terminal_compact_threshold=2200,
         terminal_summary_tokens=200,
     ).items():
         setattr(args, key, value)

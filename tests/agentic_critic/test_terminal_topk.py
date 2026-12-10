@@ -73,7 +73,7 @@ def _args(tmp_path: Path, *, candidate_count: int = 3):
         terminal_tasks_dir=str(tmp_path),
         terminal_max_context_tokens=6000,
         terminal_max_new_tokens=1000,
-        terminal_compact_threshold=1200,
+        terminal_compact_threshold=2200,
         terminal_summary_tokens=200,
     ).items():
         setattr(args, key, value)
@@ -426,7 +426,7 @@ async def test_noncanonical_sampled_ids_and_eos_preserve_candidate_alignment(_bp
     config = TerminalConfig(compaction="summary" if compact else "none")
     agent = TerminalAgent(tokenizer=tokenizer, decode=decode, execute=execute, config=config)
     initial = len(agent._encode([{"role": "system", "content": "task"}, {"role": "user", "content": "task"}]))
-    agent.options = replace(config, compact_threshold=initial + 1500)
+    agent.options = replace(config, compact_threshold=initial + 2500)
     trace = await agent.run_async("task")
     assert trace.exit_status == "Submitted" and trace.n_compactions == int(compact)
     prefix = prompts[0] + sampled[0]

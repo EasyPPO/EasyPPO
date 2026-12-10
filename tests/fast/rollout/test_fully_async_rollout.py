@@ -308,7 +308,8 @@ class TestKvCacheNamespace:
         stamps: list[str] = []
 
         async def gated_generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
-            stamps.append(group[0].kv_cache_namespace)
+            namespace, = {sample.kv_cache_namespace for sample in group}
+            stamps.append(namespace)
             await gate.get()
             return group
 
@@ -322,7 +323,11 @@ class TestKvCacheNamespace:
             await fn(train_input(rollout_id=rollout_id, trainer_model_id=trainer_model_id))
             await asyncio.sleep(0.05)
 
-            assert set(stamps[marker:]) == {f"train:{trainer_model_id}:{rollout_id}"}
+            submitted = stamps[marker:]
+            prefix = f"train:{trainer_model_id}:{rollout_id}:g"
+            assert submitted and all(s.startswith(prefix) for s in submitted)
+            ids = [int(s.removeprefix(prefix)) for s in submitted]
+            assert ids == sorted(set(ids))
 
 
 class TestRetryBuffer:

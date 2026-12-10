@@ -25,11 +25,10 @@ from miles.backends.training_utils.data.rollout import (
 )
 from miles.backends.training_utils.loss.objective import (
     compute_advantages_and_returns,
-    drop_truncated_samples_from_actor_loss,
     get_log_probs_and_entropy,
     get_values,
     log_train_advantage_computation_event,
-    scale_ppo_advantages_to_prompt_mean,
+    prepare_actor_loss,
 )
 from miles.backends.training_utils.metrics import train_dump
 from miles.backends.training_utils.metrics.log_utils import (
@@ -837,9 +836,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 if self._active_model_tag != "actor":
                     self._switch_model("actor")
 
-                # Calculate adv and returns. Need to performed before training (instead of on the fly),
-                # because we may need normalize the whole rollout.
-                compute_advantages_and_returns(self.args, rollout_data)
+                # Returns use the original masks. Actor-specific weights are known after filtering.
+                defer_normalization = getattr(self.args, "filter_truncated_in_actor_loss", False) or getattr(
+                    self.args, "ppo_prompt_mean", False
+                )
+                compute_advantages_and_returns(self.args, rollout_data, defer_normalization=defer_normalization)
                 log_train_advantage_computation_event(rollout_data)
 
             if self.rollout_data_postprocess is not None:
@@ -847,10 +848,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
             log_rollout_data(rollout_id, self.args, rollout_data)
 
-            if getattr(self.args, "filter_truncated_in_actor_loss", False):
-                drop_truncated_samples_from_actor_loss(rollout_data)
-            if getattr(self.args, "ppo_prompt_mean", False):
-                scale_ppo_advantages_to_prompt_mean(rollout_data)
+            prepare_actor_loss(self.args, rollout_data)
 
             # Train
             num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)

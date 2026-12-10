@@ -21,8 +21,6 @@ from pathlib import Path
 
 import tomlkit
 
-import agentic_critic
-
 _DATASETS = {
     "tmax": (
         "TMax-15K-Harbor",
@@ -249,6 +247,8 @@ def main():
 
     # Validation-only preparation needs neither a model tokenizer nor the agent loop.
     from transformers import AutoTokenizer
+
+    import agentic_critic
 
     source = _download("tmax", args.tasks_dir)
     rows = task_records(source, dataset="tmax", split="train", path_root=args.tasks_dir)

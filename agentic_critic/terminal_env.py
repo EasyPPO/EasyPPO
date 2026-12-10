@@ -61,9 +61,12 @@ Here are some thoughts about why you want to perform the action.
 Note: In rare cases, if you need to reference a similar format in your command, you might have
 to proceed in two steps, first writing TRIPLEBACKTICKSBASH, then replacing them with ```bash.
 """
-_SUMMARIZE = """Summarize progress for a fresh context continuing this task. Include modified files,
-commands and results, failures, and remaining work. Do not execute a command or
-claim the task is complete. Return only the summary."""
+_SUMMARIZE = """Summarize progress for a fresh context continuing this task. Use four separate sections:
+1. Modified files and what changed
+2. Verified commands and their observed results
+3. Unresolved errors and failing output
+4. The next concrete check
+Do not execute a command or claim the task is complete. Return only the summary."""
 _OBSERVATION = """<returncode>{{output.returncode}}</returncode>
 <output>{{output.output}}</output>"""
 
@@ -441,7 +444,8 @@ class TerminalAgent(DefaultAgent):
         replacement = None
         if self.options.compaction == "summary":
             summary = await self._complete(request, limit=self.options.summary_tokens, kind="summary")
-            replacement = self._summary_resume(summary.text)
+            trigger = min(self.options.compact_threshold, self.options.max_context_tokens - reserve)
+            replacement = self._summary_resume(summary.text, token_limit=min(current_size, max(1, trigger - 1024)))
         if replacement is None:
             # Retain whole assistant/observation turns, never a dangling tool result.
             start = len(self.original_messages)
@@ -504,10 +508,41 @@ class TerminalAgent(DefaultAgent):
     def _should_compact(self, current_size: int, reserve: int) -> bool:
         return current_size >= min(self.options.compact_threshold, self.options.max_context_tokens - reserve)
 
-    def _summary_resume(self, summary: str) -> list[dict] | None:
+    def _summary_resume(self, summary: str, *, token_limit: int) -> list[dict] | None:
         if not summary.strip():
             return None
-        return self.original_messages + [{"role": "user", "content": "Progress summary:\n" + summary}]
+
+        def resume(content):
+            return self.original_messages + [{"role": "user", "content": "Progress summary:\n" + content}]
+
+        history = self.messages[len(self.original_messages):]
+        action = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), None)
+        if action is not None:
+            reasoning, closed, visible = action.partition("</think>")
+            if closed:
+                action = visible
+            elif reasoning.lstrip().startswith("<think>"):
+                action = ""
+            action = action.removesuffix(getattr(self.tokenizer, "eos_token", None) or "")
+
+        # Prefer the full summary. Measure each candidate with the next action's
+        # template, including the original task and the generation prefix.
+        while summary.strip():
+            if len(self._encode(resume(summary))) < token_limit:
+                if action is None or history[-1]["role"] != "user":
+                    return resume(summary)
+                observation = history[-1]["content"]
+                # Keep the ends of both fields, where commands and errors usually appear.
+                limit = 2000
+                while limit:
+                    candidate = resume(
+                        f"{summary}\n\nLast action:\n{action[-limit:]}\n\nLast observation:\n{observation[-2 * limit:]}"
+                    )
+                    if len(self._encode(candidate)) < token_limit:
+                        return candidate
+                    limit //= 2
+            summary = summary[:len(summary) // 2]
+        raise EpisodeLimit("CannotCompact")
 
     async def run_async(self, task: str) -> TerminalTrace:
         self._completed_prefix = None

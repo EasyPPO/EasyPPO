@@ -102,6 +102,50 @@ def test_terminus_episode_budget_thresholds():
     assert notice("obs", budget + 1, budget).endswith("about 0 tokens remain]")
 
 
+@pytest.mark.parametrize("max_new_tokens", [768, 2048])
+@pytest.mark.parametrize("extra_room", [512, 0, -1])
+async def test_terminus_confirmation_compaction(max_new_tokens, extra_room):
+    from harbor.llms.chat import Chat
+    from agentic_critic.harbor_terminus import MilesTerminalLLM
+
+    tokenizer = Tokenizer()
+    prompts = []
+    question = "Are you sure you want to mark the task as complete?"
+    decline = "<task_complete>false</task_complete>"
+
+    async def decode(prompt, limit):
+        text = tokenizer.decode(prompt)
+        prompts.append(text)
+        if "Summarize progress for a fresh context" in text:
+            return completion("Check the remaining files.")
+        return completion(decline if question in text else "<task_complete>true</task_complete>")
+
+    config = TerminalConfig(
+        max_context_tokens=4096, compact_threshold=1500, max_new_tokens=max_new_tokens, summary_tokens=128
+    )
+    llm = MilesTerminalLLM()
+    llm.bind(tokenizer, decode, config)
+    chat = Chat(llm)
+    await chat.chat("Check the files.")
+    session = llm.session
+    message = {"role": "user", "content": "\n" + question}
+    size = len(session._prompt(session.messages + [message]))
+    target = config.max_context_tokens - min(1024, max_new_tokens) - extra_room
+    assert target > config.compact_threshold
+    confirmation = "x" * (target - size) + message["content"]
+    reply = await chat.chat(confirmation)
+    if extra_room < 0:
+        assert session.trace.n_compactions == 1
+        assert [c["kind"] for c in session.trace.calls] == ["action", "summary", "action"]
+        assert "Check the remaining files." in prompts[-1]
+    else:
+        assert session.trace.n_compactions == 0
+        assert confirmation in prompts[-1] and decline in reply.content
+        await chat.chat("Next terminal observation")
+        assert session.trace.n_compactions == 1
+        assert [c["kind"] for c in session.trace.calls] == ["action", "action", "summary", "action"]
+
+
 @pytest.mark.parametrize("evaluation", [False, True])
 async def test_terminus_rollout_budget_notices(monkeypatch, tmp_path, evaluation):
     from types import SimpleNamespace
@@ -157,7 +201,7 @@ async def test_terminus_rollout_budget_notices(monkeypatch, tmp_path, evaluation
 async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
     from agentic_critic.harbor_terminus import MilesTerminus2
 
-    action_text = "<response><commands></commands></response>"
+    action_text = "<think>action reasoning</think><response><commands></commands></response>"
     summary_text = ("private reasoning</think><response><analysis>ETL progress</analysis>"
                     "<plan>Verify the files</plan><commands></commands></response><|im_end|>")
     used_after_summary = sum(len(completion(text).tokens) for text in (action_text, summary_text))
@@ -192,7 +236,17 @@ async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
     assert "A submission that fails the tests scores the same as running out" in prompts[2]
     assert "ETL progress" in prompts[2] and "Verify the files" in prompts[2]
     assert "private reasoning" not in prompts[2] and "<|im_end|>" not in prompts[2]
-    assert "<commands>" not in prompts[2]
+    visible_action = "<response><commands></commands></response>"
+    assert prompts[2].count(visible_action) == 1 and "action reasoning" not in prompts[2]
+    assert "o" * 4000 in prompts[2] and "o" * 4001 not in prompts[2]
+    assert agent._llm.session.messages[-2]["role"] == "user"
+    assert len(prompts[2]) < config.compact_threshold - 1024
+    for section in ("Modified files", "Verified commands", "Unresolved errors", "next concrete check"):
+        assert section in prompts[1]
+    critic_text = tokenizer.decode([t for s in agent.trace.critic_segments for t in s.tokens])
+    assert critic_text.count(visible_action) == 2  # Two sampled actions.
+    assert critic_text.count("o" * 4000) == 3  # One original 12k observation.
+    assert "Last observation:" not in critic_text
     assert "[Harness notice, not terminal output] WARNING:" in tokenizer.decode(agent.trace.critic_segments[-1].tokens)
     await chat.chat("next observation")
     assert prompts[3].count("[Harness notice, not terminal output] WARNING:") == 1
@@ -504,8 +558,8 @@ async def test_tb21_timeout_resolved_by_harbor(monkeypatch, tmp_path, task_timeo
                         decode=None, config=TerminalConfig(), agent_protocol="terminus-2", evaluation=True)
 
 
-@pytest.mark.parametrize("task_timeout,expected", [(2400, 2000), (1200, 1200), (None, None)])
-async def test_terminus_train_timeout_capped_at_2000(monkeypatch, tmp_path, task_timeout, expected):
+@pytest.mark.parametrize("task_timeout,expected", [(3600, 2400), (1200, 1200), (None, None)])
+async def test_terminus_train_timeout_capped_at_2400(monkeypatch, tmp_path, task_timeout, expected):
     from harbor.trial.trial import Trial
     from agentic_critic.harbor_terminal import run_trial
     from tests.agentic_critic.test_terminal_data import make_task
@@ -527,4 +581,4 @@ async def test_terminus_train_timeout_capped_at_2000(monkeypatch, tmp_path, task
     with pytest.raises(ConfigChecked):
         await run_trial(task_path=task, trials_dir=tmp_path / "trials", environment="docker",
                         task_metadata={}, tokenizer=Tokenizer(), decode=None, config=TerminalConfig(),
-                        agent_protocol="terminus-2", evaluation=False, max_agent_timeout_sec=2000)
+                        agent_protocol="terminus-2", evaluation=False, max_agent_timeout_sec=2400)

@@ -235,3 +235,34 @@ def test_prompt_mean_scales_segmented_ppo_advantages_after_masking(monkeypatch):
     objective.scale_ppo_advantages_to_prompt_mean(data)
     token_sum = sum((a * m).sum() for a, m in zip(data["advantages"], data["loss_masks"], strict=True))
     torch.testing.assert_close(token_sum / 6, torch.tensor((2 - 1) / 2))
+
+
+@pytest.mark.parametrize(("offset", "spread"), [(0.0, 1e-6), (100_000.0, 1.0)])
+def test_prompt_whitening_counts_zero_advantages_and_ignores_masked_magnitude(offset, spread):
+    from miles.backends.training_utils.loss.objective import scale_ppo_advantages_to_prompt_mean
+
+    data = {
+        "prompt_group_ids": [3, 4, 3, 5],
+        "advantages": [torch.tensor(x) * spread + offset for x in ([0.], [3., 3., 3.], [2., 1e25], [1e25])],
+        "loss_masks": [torch.tensor(x) for x in ([1], [1, 1, 1], [1, 0], [0])],
+    }
+    scale_ppo_advantages_to_prompt_mean(data, normalize=True)
+    # Group 3 has two tokens and group 4 has three. Undo D/(G*T_g)
+    # to measure the moments seen by the prompt-mean actor objective.
+    g3 = torch.stack([data["advantages"][0][0], data["advantages"][2][0]]) / (5 / 4)
+    g4 = data["advantages"][1] / (5 / 6)
+    torch.testing.assert_close((g3.mean() + g4.mean()) / 2, torch.tensor(0.))
+    torch.testing.assert_close((g3.square().mean() + g4.square().mean()) / 2, torch.tensor(1.))
+
+
+def test_constant_prompt_advantages_whiten_to_zero():
+    from miles.backends.training_utils.loss.objective import scale_ppo_advantages_to_prompt_mean
+
+    data = {
+        "prompt_group_ids": [1, 2],
+        "advantages": [torch.full((n,), 0.25) for n in (3, 7)],
+        "loss_masks": [torch.ones(n) for n in (3, 7)],
+    }
+    scale_ppo_advantages_to_prompt_mean(data, normalize=True)
+    for adv in data["advantages"]:
+        torch.testing.assert_close(adv, torch.zeros_like(adv))

@@ -38,6 +38,16 @@ async def test_failed_pregrade_does_not_accept_old_output(monkeypatch, tmp_path)
     parent.assert_not_awaited()
 
 
+async def test_pregrade_timeout_is_unscored(tmp_path):
+    verifier = make_verifier(tmp_path, skip_tests_upload=True)
+    verifier.environment.exec.return_value.return_code = 124
+    with pytest.raises(RuntimeError, match="^AgentPick pre-grade command timed out$"):
+        await verifier.verify()
+    verifier.environment.exec.assert_awaited_once()
+    assert verifier.environment.exec.await_args.kwargs["timeout_sec"] == 60
+    verifier.environment.upload_dir.assert_not_awaited()
+
+
 @pytest.mark.parametrize("python", ["python3", "/opt/verifier/bin/python3.10", "$PYTHON", '"${PYTHON}"'])
 def test_safe_main_preserves_options_and_shell_data(python):
     data = """#!/bin/bash

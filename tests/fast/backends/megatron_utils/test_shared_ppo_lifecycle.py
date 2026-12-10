@@ -604,7 +604,7 @@ def test_actor_logprob_forward_is_explicit_single_step_opt_in(
     worker._train_actor(7, rollout_data, witness_info=None, attempt=0)
 
     assert worker._compute_log_prob.call_count == int(not skip_actor_forward_only and not use_rollout_logprobs)
-    actor_module.compute_advantages_and_returns.assert_called_once_with(worker.args, rollout_data)
+    actor_module.compute_advantages_and_returns.assert_called_once_with(worker.args, rollout_data, defer_normalization=False)
     train_call = actor_module.train.call_args
     assert train_call.args[6] is rollout_data["num_rollouts"]
     assert train_call.kwargs == {

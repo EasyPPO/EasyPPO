@@ -74,10 +74,10 @@ mkdir -p "$MODEL_DIR" "$DATA_DIR" "$RUN_DIR"
 
 ### Prepare the base model
 
-Run once on a node with one allocated GPU, the Miles training image, the
-`hf` CLI and Megatron at `/root/Megatron-LM`. The command downloads
-`Qwen/Qwen3.5-9B` at revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a`
-and converts it to a Megatron distributed checkpoint.
+Run once in the Miles training image with the `hf` CLI and Megatron at
+`/root/Megatron-LM`. `--prepare-model-only` downloads `Qwen/Qwen3.5-9B`
+at revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a` on CPU, then uses
+one GPU on one node for Megatron checkpoint conversion.
 
 ```bash
 python -m examples.easyppo.terminus_full_detach --prepare-model-only --model-dir "$MODEL_DIR"
@@ -104,54 +104,87 @@ Use `du --inodes --max-depth=3 "$DATA_DIR"` to verify the reclaimed inode
 count. If FCS training is needed again, regenerate its prepared data with the
 FCS instructions above; do not delete the tracked Frontier-CS source checkout.
 
-
 Configure Modal credentials on the rollout and evaluation workers. Prepare
 both datasets once on the shared mount, starting with a new
-`$DATA_DIR/harbor/agentpick-802` directory path.
+`$DATA_DIR/harbor/agentpick-csk4gby2` directory path.
 
 ```bash
 python -m pip install 'harbor[modal]==0.24.0'
-python scripts/make_miles_agentpick_data.py --published-release --tasks-dir "$DATA_DIR/harbor"
+python scripts/make_miles_agentpick_data.py --tasks-dir "$DATA_DIR/harbor"
 python scripts/make_miles_terminal_data.py --dataset terminal-bench-2.1 \
   --tasks-dir "$DATA_DIR/harbor" --out "$DATA_DIR"
-wc -l "$DATA_DIR/harbor/agentpick-802/train.jsonl" "$DATA_DIR/tb21.eval.jsonl"
+wc -l "$DATA_DIR/harbor/agentpick-csk4gby2/train.jsonl" "$DATA_DIR/tb21.eval.jsonl"
 ```
 
-To update an existing dataset, prepare it in a fresh directory and point all workers at that directory. Preparation records the pinned CPU, memory and disk allocations in the task configuration. The current Modal backend enforces CPU and memory and uses its own sandbox filesystem capacity. Preparation sets agent and verifier timeouts to 2,400 and 600 seconds, and preserves task entrypoints and protected-file checks for the Modal runner. The pinned runbook release produces 802 training rows. Each derived environment contains the published Dockerfile and its declared build files. AgentPick runs the agent and verifier as root and scores the fresh reward.txt produced by the task verifier. Harbor allows public egress during verification and retains the task network policy during agent execution. Terminal-Bench 2.1
-produces 89 evaluation rows pointing to `harbor/terminal-bench-2-1-tmux`. Each evaluation image extends its official task image with tmux and checks `tmux -V` during the build. Rerun the evaluation preparation command above to update an existing `tb21.eval.jsonl`. Both launchers read these JSONL files.
+AgentPick prepares 542 csk4gby2 training rows. To rebuild, prepare both
+datasets under a fresh task root and pass that root and its manifests to the
+launcher. Each AgentPick task image
+adds the Terminus tmux layer to its source Dockerfile. The manifest carries
+the service entrypoint where present and the protected paths and commands.
+Each row's `agentpick_workdir` (final Dockerfile `WORKDIR`, default `/app`)
+selects `AgentPickVerifier`, which reads the fresh `/logs/verifier/reward.txt`.
+
+The training agent and verifier run as root. The agent timeout is 2,400 s.
+The verifier uses the task's validated timeout (default 600 s). A timeout in
+its 60 s pre-grade setup (`rc == 124`) discards the training draw as an
+unscored infrastructure failure. The agent follows the task network policy.
+Verification allows public egress. Task configs record CPU, memory and disk
+allocations. Modal enforces CPU and memory and supplies the sandbox disk.
+
+The 89 rows in `tb21.eval.jsonl` point to tasks under
+`$DATA_DIR/harbor/terminal-bench-2-1-tmux`. Each derived image adds tmux to the official task image or
+Dockerfile and checks `tmux -V` at build time. Rerunning the TB2.1 command
+reuses the prepared task tree and rewrites `tb21.eval.jsonl`.
 
 **Configure.** The two launchers use the same asynchronous PPO recipe.
-Each allocated node runs 32 persistent training trial workers and 4 separate
+Each GPU node runs 32 persistent training trial workers and 4 separate
 evaluation trial workers, each reserving one Ray CPU. Allocate 64 CPUs per
 training node. Dedicated evaluation admits 64 in-flight trials per evaluation
 GPU (128 on the default allocation) and each TP1 eval engine runs at most 64 requests.
 
 | Setting | Default |
 |---|---|
-| GPU allocation | 2 nodes × 8 GPUs. Actor and critic share 6, training rollout uses 8, evaluation uses 2. Trainer TP1, one GPU per rollout or eval engine. |
-| Async rollout | 32 prompts × 12 trajectories per batch. The finished-group buffer holds six batches (192 groups). Concurrency cap 600 draws, 512 requests per engine. Ray actors handle HTTP POSTs by default (disable with `--no-use-distributed-post`). Weight publication uses `in_place`; maximum weight staleness is 5 updates. |
-| Generation | Terminus-2 XML, 32,768-token context, up to 8,192 new tokens per action. Compact at 16,384 context tokens, up to 6,144 new tokens per summary including thinking. Each compaction replaces the actor history with the original task and the visible summary, including an empty summary. The episode budget is 102,400 generated tokens including summaries. Training warns when 24,576 or fewer tokens remain and again at 8,192 or fewer. Other turns after the first warning show a one-line budget status. Confirmation prompts skip reminders. Evaluation disables all budget notices. |
-| Updates | 150 batches, first 30 critic-only. Eight critic updates of 48 trajectories each for a full batch (LR 5e-6, value clip 0.2, value loss coefficient 0.5). One actor update per subsequent batch (LR 3e-6, one warmup step). |
+| GPU allocation | 2 nodes × 8 GPUs. Actor and critic share 6, training rollout uses 8, evaluation uses 2. Trainer TP2 with sequence parallelism (DP3 across the 6 shared GPUs). Override trainer TP with `--tensor-model-parallel-size`. Rollout and eval use one GPU per engine. |
+| Async rollout | 32 prompts × 12 trajectories per batch. The finished-group buffer holds six batches (192 groups). Concurrency cap 600 draws, 512 requests per training rollout engine. Ray actors handle HTTP POSTs by default (disable with `--no-use-distributed-post`). Weight publication uses `in_place`. Each training prompt group shares its own radix cache namespace. Maximum weight staleness is 5 updates. |
+| Generation | Terminus-2 XML, up to 250 turns, 32,768 context tokens, up to 8,192 new tokens per action. Incremental tmux observations collapse repeated command and heredoc echo, keeping the closing line and any pending input visible. The episode budget is 102,400 generated tokens including summaries. Training warns when the remaining budget reaches or falls below 24,576 and 8,192 tokens. Other turns after the first warning show a one-line status. Evaluation omits budget notices. |
+| Compaction | At 16,384 context tokens, request a visible four-section handoff covering modified files, verified commands and results, unresolved errors, and the next check. Allow up to 6,144 new tokens including thinking. Resume with the original task, visible summary and, when available, the tails of the last visible action and observation (up to 2,000 and 4,000 characters, shortened to fit). An empty visible summary falls back to recent turns. Completion confirmations skip budget notices and defer compaction if at least 1,024 context tokens remain for the reply. |
+| Updates | 150 batches, first 30 critic-only. Eight critic updates of 48 trajectories each for a full batch (LR 5e-6, value clip 0.2, value loss coefficient 0.5). One actor update per subsequent batch (LR 3e-6, no warmup). |
 | Critic weighting | Inverse prompt return STD with floor `1 / (2 * sqrt(n))` for binary rewards in {0, 1}. The configured group size n = 12 gives 0.1443375673, including for partial groups. |
-| Actor loss | Score centering with PPO advantages, sampled rollout log probabilities, top-32 candidates and TIS clipped at 2. Fused log probabilities with in-place backward. W&B logs actor entropy as `train/entropy_loss` with entropy coefficient 0. |
-| Memory and kernels | Per-GPU microbatch limits are 122,880 input tokens for the actor and 163,840 for the critic. Both training modes check the complete chronological history before batching, including after a resume. A draw above that length is excluded from actor and critic updates; other draws from its prompt remain eligible. W&B records one `critic_overlength/dropped` event per excluded draw and the interval count in `rollout/fully_async/critic_overlength_dropped`. SGLang static memory fraction 0.92; dense attention uses Triton on Blackwell or FA3 with `--gpu-arch hopper`. Trainer linear attention uses FLA. |
-| Evaluation and checkpoints | Evaluate the base and every 10 rollout batches, 89 tasks × 5 trials using the training sampling parameters (temperature 1.0, top-p 1.0, top-k -1). Do not lower `--eval-interval` to 5 on the 2-GPU eval allocation: one 445-trial evaluation takes ~1.6 h, which is slower than 5 training rollouts and triggers eval backpressure that stalls the training GPUs. Save every 5 batches and at the final batch. Keep the latest three complete actor, critic and rollout checkpoints, plus the end-of-critic-warmup checkpoint (`rollout_id = num_critic_only_steps - 1`, e.g. step 29). |
+| Actor loss | Give each prompt equal weight in advantage normalization and actor loss reduction (`--normalize-advantages --ppo-prompt-mean`). Score centering with PPO advantages, sampled rollout log probabilities, top-32 candidates and TIS clipped at 2. Fused log probabilities with in-place backward. W&B logs actor entropy as `train/entropy_loss` with entropy coefficient 0. |
+| Memory and kernels | Per-GPU input budgets are 184,320 tokens per actor microbatch and 256,000 per critic microbatch. At TP2 with sequence parallelism, full-size fused score-centering actor packs and GDN critic packs require full, uniform activation recomputation one layer at a time on 191.5 GB B200s (`--recompute-granularity full --recompute-method uniform --recompute-num-layers 1`). SGLang uses a 0.92 static memory fraction, Triton dense attention on Blackwell and FA3 with `--gpu-arch hopper`. Trainer linear attention uses FLA. |
+| Evaluation and checkpoints | Evaluate the base model, every 10 batches and at the final batch on 89 tasks × 5 trials (temperature 1.0, top-p 1.0, top-k -1, inherited from training). If two evaluations are still pending when another is due, wait for the oldest (do not lower `--eval-interval` to 5 on the 2-GPU eval allocation, where one 445-trial evaluation takes ~1.6 h and stalls training). Save every 5 batches and at the final batch. Pass `--async-save` for background checkpoint writing. The final save is synchronous. Keep the latest three complete actor, critic and rollout checkpoint sets plus the last critic-only checkpoint (step 29 by default). |
 
-Modal retries a transient image startup failure once in a fresh sandbox before agent execution. An unexpected error inside a task's Harbor trial aborts that draw. The fully async collector takes 32 prompt groups per batch and trains on their surviving draws. Filtering can reduce the batch below 384 trajectories. Each optimizer step uses its actual trajectory count. If fewer than eight critic steps can occupy every data-parallel rank, the critic uses fewer steps. A batch with fewer surviving trajectories than data-parallel ranks is skipped. Packing still requires the same number of nonempty microbatches on every rank within its token budget. Each evaluation trial with an infrastructure failure scores zero and counts toward the mean reward and pass@k. Model decode errors, authentication failures, and explicit cancellation propagate. W&B updates the running training count `infra/failed_draws` and `infra/by_type/<exception>` when groups with failed draws finish, even while the trainer waits for a batch. It also reports failed draws by exception type under `rollout/fully_async/terminal_infra_failures` (since the last metrics collection) and `eval/tb21/terminal_infra_failures` (per evaluation).
+Both critic modes drop draws whose complete chronological history exceeds the
+critic token budget, including on resume. Modal retries transient sandbox
+startup failures once. Training discards draws with trial infrastructure
+failures. The collector randomly selects 32 groups with at least 6 surviving
+draws each. Each optimizer step uses its actual trajectory count. The critic
+uses fewer steps if eight would leave a data-parallel rank empty. A batch
+smaller than the DP rank count is skipped. Each rank must fit the same number
+of nonempty microbatches within its token budget. Evaluation counts
+infrastructure failures as zero in mean reward and pass@k. Model decode
+errors, authentication failures and explicit cancellation propagate.
+
+At rollout metrics collection, W&B reports cumulative history drops in
+`critic_overlength/dropped` and interval drops in
+`rollout/fully_async/critic_overlength_dropped`. Training infrastructure
+failures have cumulative counts in `infra/failed_draws` and
+`infra/by_type/<exception>`. Counts by exception type appear under
+`rollout/fully_async/terminal_infra_failures` per interval and
+`eval/tb21/terminal_infra_failures` per evaluation.
 
 W&B reports `episode_token_limit/{count,ratio}` and `turn_limit/{count,ratio}` under `rollout/` and `eval/tb21/`. Each episode with a recorded exit status counts once, including across compaction. Each pass@k averages prompts with at least k observed draws. At each training dequeue, `rollout/fully_async/queue_reward_sum_at_get` sums episode rewards across all groups left after staleness filtering, including the batch being taken.
 
 **Trial diagnostics.** Terminus launchers stage each trial under node-local
 `/tmp` and hand only completed or torn-down trial directories to one archive
 writer per node and role. Writers publish immutable `archives/train` and
-`archives/eval` tar.zst shards (128 trial roots or 30 seconds; zstd level 1),
-then remove the staged files. Backpressure bounds the completed staging queue;
-flush the remaining archives on graceful shutdown or completion of evaluation.
-Top-128 candidates stay in Sample and the existing resume checkpoint, not
-in diagnostic NPZ files. A hard kill can lose unflushed diagnostic logs but
-does not change the checkpoint resume contract. Old persisted trial trees
-are not migrated automatically; archive or remove obsolete historical logs
-after verifying they are no longer used.
+`archives/eval` tar.zst shards (128 trial roots or 30 seconds, zstd level 1),
+then remove the staged files. Backpressure bounds the staging queue. Writers
+flush at graceful shutdown or evaluation completion. Top-32 score-centering
+candidates stay in training `Sample` objects and rollout checkpoint state.
+Diagnostic NPZ files omit them. A hard kill can lose unflushed trial logs.
+Archive or remove obsolete historical trial trees after verifying they are
+no longer used.
 
 **Launch.** Set the allocation below and run the command for the desired critic.
 The full-detach critic reads chronological history with gradients detached at
@@ -170,7 +203,7 @@ new W&B curve shows the first resumed training rollout at `rollout/step = 30`.
 TB=(
   --num-nodes "${NUM_NODES:-2}" --num-gpus-per-node "${GPUS_PER_NODE:-8}"
   --tasks-dir "$DATA_DIR/harbor" --model-dir "$MODEL_DIR" --output-dir "$RUN_DIR"
-  --prompt-data "$DATA_DIR/harbor/agentpick-802/train.jsonl"
+  --prompt-data "$DATA_DIR/harbor/agentpick-csk4gby2/train.jsonl"
   --eval-data "$DATA_DIR/tb21.eval.jsonl"
 )
 ```
@@ -183,9 +216,11 @@ python -m examples.easyppo.terminus_full_detach "${TB[@]}" --run-id tb21-9b-full
 python -m examples.easyppo.terminus_actor_summary "${TB[@]}" --run-id tb21-9b-actor-summary
 ```
 
-Override training capacity with `--trainer-num-nodes`, `--trainer-gpus-per-node`
-and `--eval-num-gpus`. Set `--max-tokens-per-gpu` for actor packs, `--critic-max-tokens-per-gpu` for critic packs
-and `--async-max-concurrent-samples` for the rollout concurrency cap.
+Set trainer capacity with `--trainer-num-nodes` and `--trainer-gpus-per-node`.
+Reserve evaluation GPUs with `--eval-num-gpus`. Set `--max-tokens-per-gpu`
+for actor packs, `--critic-max-tokens-per-gpu` for critic packs and the
+chronological history limit, and `--async-max-concurrent-samples` for the
+rollout concurrency cap.
 
 To provision the default two B200 nodes through Modal, add `--launch-modal`
 to either training command above, plus `--modal-volume NAME --modal-mount "$TB_ROOT"`.

@@ -299,3 +299,52 @@ def _worker_reused_zero_kl(rank: int, world_size: int, port: int) -> None:
 
 def test_reused_zero_kl_matches_single_rank_baseline_with_context_parallelism() -> None:
     run_multiprocess(_worker_reused_zero_kl)
+
+
+def _worker_actor_whitening(rank, world_size, port):
+    from miles.backends.training_utils.loss.objective import prepare_actor_loss
+
+    init_gloo(rank, world_size, port=port)
+    try:
+        state = _parallel_state()
+        state.intra_dp = GroupInfo(rank, world_size, dist.group.WORLD)
+        set_parallel_state(state)
+        for prompt_mean in (True, False):
+            args = Namespace(ppo_prompt_mean=prompt_mean, normalize_advantages=True, filter_truncated_in_actor_loss=True,
+                             compute_advantages_and_returns=True, use_rollout_logprobs=False, use_opd=False,
+                             skip_actor_forward_only=False, kl_coef=0.0, gamma=1.0, lambd=1.0,
+                             advantage_estimator="ppo", qkv_format="thd")
+            # Both ranks own part of group 1. Its six active tokens outnumber
+            # group 0's two. A truncated third group and masked observations
+            # must have no influence on either set of statistics.
+            rewards = [2., -1.] if rank == 0 else [-1., 1000.]
+            masks = [[1, 0, 1], [1]] if rank == 0 else [[1] * 5, [1] * 20]
+            counts = [len(mask) for mask in masks]
+            data = dict(prompt_group_ids=[0, 1] if rank == 0 else [1, 2], rewards=rewards,
+                        response_lengths=counts, total_lengths=[n + 1 for n in counts],
+                        truncated=[False, rank == 1], values=[torch.zeros(n) for n in counts],
+                        loss_masks=[torch.tensor(mask) for mask in masks])
+            compute_advantages_and_returns(args, data, defer_normalization=True)
+            prepare_actor_loss(args, data)
+
+            # Equal-prompt population mean = 0.5, std = 1.5. Its two
+            # whitened values are +1 and -1 before D/(G*T_g) scaling.
+            unweighted = torch.tensor([2.] * 2 + [-1.] * 6)
+            for i, (reward, original_mask) in enumerate(zip(rewards, masks, strict=True)):
+                original_mask = torch.tensor(original_mask)
+                torch.testing.assert_close(data["returns"][i], original_mask * reward)
+                mask = data["loss_masks"][i].bool()
+                if data["truncated"][i]:
+                    assert not mask.any()
+                    continue
+                if prompt_mean:
+                    expected = 2.0 if data["prompt_group_ids"][i] == 0 else -2 / 3
+                else:
+                    expected = (reward - unweighted.mean()).item() / unweighted.std().item()
+                torch.testing.assert_close(data["advantages"][i][mask], torch.full((int(mask.sum()),), expected))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_actor_whitening_across_dp_after_truncation():
+    run_multiprocess(_worker_actor_whitening)

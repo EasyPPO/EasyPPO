@@ -366,7 +366,8 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     assert "--colocate" not in args and "--offload-rollout" not in args
     assert "--keep-old-actor" not in args and "--use-rollout-logprobs" in args
     assert "--filter-truncated-in-actor-loss" not in args and "--skip-eval-before-train" not in args
-    expected = {"--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 184320, "--critic-max-tokens-per-gpu": 256000,
+    assert args.count("--normalize-advantages") == 1
+    expected = {"--lr": 3e-6, "--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 184320, "--critic-max-tokens-per-gpu": 256000,
                 "--global-batch-size": 384, "--rollout-batch-size": 32, "--n-samples-per-prompt": 12,
                 "--async-max-concurrent-samples": 600, "--async-data-buffer-capacity-factor": 6, "--max-weight-staleness": 5,
                 "--async-min-group-draws": 6, "--async-data-buffer-selection": "random", "--tensor-model-parallel-size": 2, "--lr-warmup-iters": 0,
@@ -383,13 +384,14 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     dataset, = json.loads(base64.b64decode(encoded))["datasets"]
     assert (dataset["name"], dataset["path"]) == ("tb21", "eval.jsonl")
     assert args[args.index("--loss-type") + 1] == "score_centering"
-    assert "--fully-async" in args and "--ppo-prompt-mean" not in args and "--sequence-parallel" in args
+    assert "--fully-async" in args and "--ppo-prompt-mean" in args and "--sequence-parallel" in args
     assert float(args[args.index("--critic-return-std-floor") + 1]) == pytest.approx(0.5 / math.sqrt(12))
     assert "--recompute-loss-function" not in args
     for flag, value in {"--critic-context-mode": mode, "--critic-num-steps-per-rollout": "8",
                         "--sglang-attention-backend": flash, "--linear-attention-backend": "fla",
                         "--terminal-environment": "modal", "--terminal-agent-protocol": "terminus-2",
                         "--terminal-compact-threshold": "16384", "--terminal-max-total-tokens": "102400",
+                        "--terminal-max-steps": "250",
                         "--terminal-max-context-tokens": "32768", "--rollout-max-context-len": "32768",
                         "--terminal-compaction": "summary", "--terminal-summary-tokens": "6144", "--n-samples-per-eval-prompt": "5",
                         "--terminal-max-new-tokens": "8192", "--eval-max-response-len": "8192",

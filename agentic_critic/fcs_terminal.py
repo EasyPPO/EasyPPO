@@ -76,7 +76,7 @@ class FcsSubmissionAgent(TerminalAgent):
             current_size > self.options.compact_threshold or current_size >= self.options.max_context_tokens - reserve
         )
 
-    def _summary_resume(self, summary: str) -> list[dict] | None:
+    def _summary_resume(self, summary: str, *, token_limit: int) -> list[dict] | None:
         # With thinking disabled the template already closed the block in the prompt.
         if self.options.fcs_summary_thinking:
             summary = summary_text(summary)

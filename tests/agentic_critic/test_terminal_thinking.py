@@ -90,7 +90,7 @@ async def test_thinking_enabled_episode_preserves_exact_tokens_and_compaction(to
     config = TerminalConfig(compaction="summary" if compact else "none")
     agent = TerminalAgent(tokenizer=tokenizer, decode=decode, execute=execute, config=config)
     initial_size = len(agent._encode([{"role": "system", "content": _SYSTEM}, {"role": "user", "content": "task"}]))
-    agent.options = replace(config, compact_threshold=initial_size + 500)
+    agent.options = replace(config, compact_threshold=initial_size + 1500)
     trace = await agent.run_async("task")
     assert trace.exit_status == "Submitted" and trace.n_format_errors == 0
     assert commands == ["inspect", "submit"]
@@ -99,7 +99,8 @@ async def test_thinking_enabled_episode_preserves_exact_tokens_and_compaction(to
     assert all(tokenizer.decode(p).endswith("<|im_start|>assistant\n<think>\n") for p in prompts)
     if compact:
         resumed = tokenizer.decode(prompts[-1])
-        assert "Progress: inspected" in resumed and "z " * 100 not in resumed
+        assert "Progress: inspected" in resumed and "Last observation:" in resumed
+        assert "z " in resumed and len(prompts[-1]) < agent.options.compact_threshold - 1024
     fields = trace.sample_fields()
     assert sum(sum(f["loss_mask"]) for f in fields) == sum(map(len, sampled))
     # Every request/response pair must survive byte-for-byte in one actor segment.
@@ -157,7 +158,7 @@ async def test_token_in_reuses_noncanonical_sampled_ids_before_next_decode(token
     agent = TerminalAgent(tokenizer=tokenizer, decode=decode, execute=execute, config=config)
     task = "TOKEN_IN_TASK_SENTINEL"
     initial = agent._encode([{"role": "system", "content": _SYSTEM}, {"role": "user", "content": task}])
-    agent.options = replace(config, compact_threshold=len(initial) + 500)
+    agent.options = replace(config, compact_threshold=len(initial) + 1500)
     trace = await agent.run_async(task)
     assert trace.exit_status == "Submitted" and trace.critic_memory_exact
     assert len(trace.segments) == 1 + int(compact)
@@ -241,7 +242,7 @@ async def test_length_limited_turns_continue_with_masked_eos_and_exact_tokens(to
     config = TerminalConfig(compaction="summary" if compact else "none", continue_on_length=True)
     agent = TerminalAgent(tokenizer=tokenizer, decode=decode, execute=execute, config=config)
     initial_size = len(agent._encode([{"role": "system", "content": _SYSTEM}, {"role": "user", "content": "task"}]))
-    agent.options = replace(config, compact_threshold=initial_size + 500)
+    agent.options = replace(config, compact_threshold=initial_size + 1500)
     trace = await agent.run_async("task")
     assert trace.exit_status == "Submitted" and not trace.truncated
     assert trace.truncated_turns == 1 and trace.critic_memory_exact

@@ -52,8 +52,8 @@ class ScriptArgs(async_ppo.ScriptArgs):
     max_total_tokens: int = 100 * 1024
     max_context_tokens: int = 32768
     max_new_tokens: int = 8192
-    max_steps: int = 120
-    actor_lr: float = 2e-6
+    max_steps: int = 250
+    actor_lr: float = 3e-6
     weight_decay: float = 0
     seed: int = 42
     sglang_mem_fraction_static: float = 0.92
@@ -196,6 +196,8 @@ def main(default_mode=None):
             "--balance-data",
             "--allow-partial-train-step",
             "--async-min-group-draws", "6",
+            "--ppo-prompt-mean",
+            "--normalize-advantages",
             "--async-data-buffer-selection", "random",
             "--eval-max-concurrent-trials-per-gpu", str(args.eval_trials_per_gpu),
             *(("--eval-sglang-max-running-requests", str(args.eval_trials_per_gpu)) if args.eval_num_gpus else ()),

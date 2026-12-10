@@ -231,3 +231,42 @@ async def test_saturated_input_queue_accepts_the_first_interrupt(terminal):
     await wait_for_file(root / "interrupted")
     await session.send_keys("after")
     assert "Held" not in await agent._observe_terminal()
+
+
+@pytest.mark.parametrize("tail", ["", "\n", "\n\n  "])
+def test_collapse_echo_keeps_pending_input_and_short_or_unmatched_runs(tail):
+    from agentic_critic.terminus_tmux import _collapse_echo
+
+    typed = "cat <<'END'\n  first\nsecond\nthird\nEND\n"
+    run = "a>   first\n> second\n\n> third\n> END"
+    assert _collapse_echo(run + tail, typed) == (run + tail, 0)
+    output = f"{run}\n> program output\n$"
+    assert _collapse_echo(output, typed) == (
+        "[4 lines you typed were echoed back; omitted]\n> END\n> program output\n$", 4
+    )
+    short = "> second\n> third\n> END\n$"
+    assert _collapse_echo(short, typed) == (short, 0)
+
+
+@pytest.mark.parametrize("lines", [4, 80])
+async def test_incremental_observation_collapses_sent_heredoc(terminal, lines):
+    agent, calls, root = terminal
+    session = agent._session
+    await session.send_keys("PS2='> '; touch prompt-ready\n")
+    await wait_for_file(root / "prompt-ready")
+    await agent._observe_terminal()
+    body = [f"line-{i:02d} " + "x" * 48 for i in range(lines)]
+    script = "\n".join(["cat > result <<'END'", *body, "END", "touch written", ""])
+    await session.send_keys(script)
+    await wait_for_file(root / "written")
+    assert (root / "result").read_text() == "\n".join(body) + "\n"
+    assert any("tmux paste-buffer" in c for c in calls) == (len(script.encode()) >= 4000)
+
+    observed = await agent._observe_terminal()
+    assert f"[{lines} lines you typed were echoed back; omitted]\n> END" in observed
+    assert body[0] not in observed
+    # Output can keep arriving after the model polls without typing another key.
+    delta = "\n".join([*(f"> {line}" for line in body), "> END", "$"])
+    env = session.environment
+    assert "omitted]" in env.finish_observation(delta, "$", incremental=True, scrolled=False)
+    assert env.finish_observation(delta, "$", incremental=True, scrolled=False) == delta

@@ -33,6 +33,86 @@ def test_missing_task_and_instruction_fail(tmp_path):
         task_records(tmp_path, dataset="terminal-bench-2.1", split="test")
 
 
+def test_agentpick_subset_selection_and_preparation(monkeypatch, tmp_path):
+    import hashlib
+    import tarfile
+    import tomllib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import make_miles_agentpick_data as data
+
+    base, updated = data._BASE_REVISION, data._REVISION
+    snapshots = tmp_path / "snapshots"
+    for revision in (base, updated):
+        (snapshots / revision / "data").mkdir(parents=True)
+    (snapshots / base / "metadata").mkdir()
+    pymc = "pymc-devs__pymc-7637"
+    repaired = "games_20260611_205750_001"
+    dropped = "software-engineering_20260604_194036_025"
+    rows = [(pymc, "TMAX", "clean"), (repaired, "TMAX", "calibforge_clean"), (dropped, "TMAX", "clean"),
+            ("moved", "TMAX", "calibforge_clean"), ("moved2", "TMAX", "clean")]
+    rows.extend((f"task-{i}", "TMAX", "clean") for i in range(542 - len(rows)))
+    excluded = [("smith-task", "SMITH", "clean"), ("tw_14495", "TMAX", "clean"),
+                ("tw_733601", "TMAX", "clean"), ("repair", "TMAX", "repair")]
+    (snapshots / base / "metadata/split_assignment.tsv").write_text(
+        "task_id\tcorpus\tsplit\n" + "".join("\t".join(row) + "\n" for row in rows + excluded)
+    )
+    monkeypatch.setattr(data, "hf_hub_download", lambda *a, **kw: pytest.fail("unexpected network access"))
+    selected = data.selected_tasks(snapshots)
+    assert [r["task_id"] for r in selected] == [r[0] for r in rows]
+    monkeypatch.setattr(data, "selected_tasks", lambda archive_dir: selected[:5])
+
+    splits = {
+        base: {"clean": [pymc, dropped, "moved2"], "calibforge_clean": [repaired, "moved"]},
+        updated: {"clean": [pymc], "calibforge_clean": [repaired], "repair": ["moved2"], "calibforge_repair": ["moved"]},
+    }
+    for revision, split_ids in splits.items():
+        dest = snapshots / revision / "data"
+        for split, ids in split_ids.items():
+            settings = [
+                dict(task_id=task_id, req_cpus=1 if revision == base else 3,
+                     req_memory_mb=1024 if revision == base else 3072, est_disk_mb=2048 if revision == base else 8192,
+                     protected_paths='["/input"]', protected_cmds="[]")
+                for task_id in ids
+            ]
+            if revision == updated and split != "repair":
+                for row in settings:
+                    row["validated_test_timeout_s"] = {pymc: 1200, "moved": 1800}.get(row["task_id"])
+            pq.write_table(pa.Table.from_pylist(settings), dest / f"{split}.parquet")
+            if split in data._ARCHIVES:
+                archive = dest / f"tasks-{split}.tar"
+                with tarfile.open(archive, "w") as tar:
+                    for task_id in ids:
+                        task = make_task(tmp_path / revision / "tasks", task_id)
+                        if task_id == repaired and revision == updated:
+                            with (task / "environment/Dockerfile").open("a") as image:
+                                image.write('WORKDIR /build\nWORKDIR /work\nENTRYPOINT ["/entrypoint.sh"]\n')
+                        (task / "tests/test.sh").write_text(revision)
+                        tar.add(task, arcname=f"tasks/{task_id}")
+                digests = data._BASE_ARCHIVES if revision == base else data._ARCHIVES
+                monkeypatch.setitem(digests, split, hashlib.sha256(archive.read_bytes()).hexdigest())
+
+    data.prepare(tmp_path, snapshots)
+    manifest = tmp_path / "agentpick-csk4gby2/train.jsonl"
+    records = [json.loads(line)["metadata"] for line in manifest.read_text().splitlines()]
+    assert [r["source_task_id"] for r in records] == [pymc, repaired, dropped, "moved", "moved2"]
+    assert [r["agentpick_workdir"] for r in records] == ["/app", "/work", "/app", "/app", "/app"]
+    assert records[1]["modal_task_entrypoint"] == "/entrypoint.sh"
+    for record, timeout in zip(records, [1200, 600, 600, 1800, 600], strict=True):
+        task = tmp_path / record["task_path"]
+        assert record["protected_paths"] == ["/input"]
+        expected_revision = updated if task.name in (pymc, repaired) else base
+        assert (task / "tests/test.sh").read_text() == record["source_revision"] == expected_revision
+        config = tomllib.loads((task / "task.toml").read_text())
+        assert config["agent"]["user"] == config["verifier"]["user"] == "root"
+        assert (config["agent"]["timeout_sec"], config["verifier"]["timeout_sec"]) == (2400, timeout)
+        expected = (1, 4096, 4096) if task.name == dropped else (3, 3072, 8192)
+        assert tuple(config["environment"][key] for key in ("cpus", "memory_mb", "storage_mb")) == expected
+
+
 def test_common_root_keeps_train_and_eval_paths_distinct(tmp_path):
     make_task(tmp_path / "train", "same-name")
     make_task(tmp_path / "eval", "same-name")
