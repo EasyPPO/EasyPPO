@@ -369,7 +369,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     assert "--keep-old-actor" not in args and "--use-rollout-logprobs" in args
     assert "--filter-truncated-in-actor-loss" not in args and "--skip-eval-before-train" not in args
     assert args.count("--normalize-advantages") == 1
-    expected = {"--lr": 3e-6, "--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 184320, "--critic-max-tokens-per-gpu": 256000,
+    expected = {"--lr": 2e-6, "--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 184320, "--critic-max-tokens-per-gpu": 256000,
                 "--global-batch-size": 384, "--rollout-batch-size": 32, "--n-samples-per-prompt": 12,
                 "--async-max-concurrent-samples": 600, "--async-data-buffer-capacity-factor": 6, "--max-weight-staleness": 5,
                 "--async-min-group-draws": 6, "--async-data-buffer-selection": "random", "--tensor-model-parallel-size": 2, "--lr-warmup-iters": 0,
