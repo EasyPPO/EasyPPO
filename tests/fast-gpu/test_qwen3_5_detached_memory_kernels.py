@@ -42,14 +42,12 @@ def _packed():
 
 
 @pytest.mark.parametrize("head_dim", [64, 256])
-def test_native_te_bottom_right_memory_attention_values_gradients_and_recompute(monkeypatch, head_dim):
+def test_native_te_bottom_right_memory_attention_values_gradients_and_recompute(monkeypatch, model_parallel, head_dim):
     # Match the training recipe: cuDNN backward rejects the one-token segment.
     monkeypatch.setenv("NVTE_FLASH_ATTN", "1")
     monkeypatch.setenv("NVTE_FUSED_ATTN", "0")
     monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
-    # The Qwen FA4 window fix applies to its native 256-wide heads. Keep the
-    # generic 64-wide case on FA2; the pinned FA4 still mishandles that window.
-    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "1" if head_dim == 256 else "0")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "0")
     _require_cuda()
     from megatron.core.transformer.enums import AttnMaskType
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -151,9 +149,11 @@ def test_native_fla_conv_and_recurrent_memory_state_gradients_and_recompute(mode
         torch.testing.assert_close(parameter.grad, grad, atol=0.025, rtol=0.025)
 
 
-@pytest.mark.parametrize("detached", [False, True], ids=["packed-actor", "detached-critic"])
-def test_sm100_fa4_causal_hd256_against_reference(monkeypatch, detached):
-    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "1")
+@pytest.mark.parametrize("mode", ["actor", "packed-critic", "detached-critic"])
+def test_sm100_fa4_causal_hd256_against_reference(monkeypatch, model_parallel, mode):
+    detached = mode == "detached-critic"
+    # The actor regression specifically exercises TE's optional FA4 window hook.
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "1" if mode == "actor" else "0")
     _require_cuda()
     if torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("SM100 FA4 regression")
@@ -168,7 +168,7 @@ def test_sm100_fa4_causal_hd256_against_reference(monkeypatch, detached):
     torch.manual_seed(45)
     config = TransformerConfig(num_layers=1, hidden_size=1024, num_attention_heads=4, num_query_groups=2,
                                kv_channels=256, attention_dropout=0.0, params_dtype=torch.bfloat16)
-    cls = DetachedMemoryDotProductAttention if detached else QwenCausalDotProductAttention
+    cls = QwenCausalDotProductAttention if mode == "actor" else DetachedMemoryDotProductAttention
     layer = cls(config, 1, AttnMaskType.causal, "self").cuda()
     versions = []
     layer.flash_attention.register_forward_pre_hook(
@@ -177,8 +177,21 @@ def test_sm100_fa4_causal_hd256_against_reference(monkeypatch, detached):
     packed = _packed()
     if not detached:
         packed.critic_segment_lengths = None
-    inputs = [torch.randn(24, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True) for h in (4, 2, 2)]
-    output = layer(*inputs, None, AttnMaskType.causal, packed_seq_params=packed).reshape(24, 4, 256)
+    inputs = []
+    for heads, stride in zip((4, 2, 2), (1, 2, 1), strict=True):
+        tensor = torch.randn(25, heads, 256 * stride, device="cuda", dtype=torch.bfloat16)
+        view = tensor[1:, :, ::stride]
+        inputs.append((tensor[:24, :, :256].contiguous() if mode == "actor" else view).requires_grad_())
+
+    def forward(*values):
+        return layer(*values, None, AttnMaskType.causal, packed_seq_params=packed)
+
+    flat = forward(*inputs)
+    if mode != "actor":
+        assert flat.grad_fn.next_functions[0][0].name() == "_VarlenBackward"
+        assert inputs[0].is_contiguous() and inputs[0].storage_offset() > 0
+        assert not inputs[1].is_contiguous()
+    output = flat.reshape(24, 4, 256)
     reference_inputs = [x.detach().float().requires_grad_() for x in inputs]
     refs = []
     for start, end in ((0, 13), (13, 22), (22, 24)):
@@ -201,8 +214,12 @@ def test_sm100_fa4_causal_hd256_against_reference(monkeypatch, detached):
     expected = torch.autograd.grad(reference, reference_inputs, probe.float())
     for grad, target in zip(actual, expected, strict=True):
         torch.testing.assert_close(grad.float(), target, rtol=0.04, atol=0.04)
-    if detached:
-        # TE can dispatch short rectangular segments to another flash backend.
-        assert 4 in versions
-    else:
+    if mode == "actor":
         assert versions == [4]
+    else:
+        replay = checkpoint(forward, *inputs, use_reentrant=True)
+        torch.testing.assert_close(replay, flat, atol=0, rtol=0)
+        replay.backward(probe.flatten(1))
+        for x, target in zip(inputs, expected, strict=True):
+            torch.testing.assert_close(x.grad.float(), target, rtol=0.04, atol=0.04)
+        assert versions == []

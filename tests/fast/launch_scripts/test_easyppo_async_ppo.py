@@ -354,6 +354,8 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     invocation, = backend.training
     args = shlex.split(invocation["train_args"])
     assert invocation["train_script"] == "train_async.py"
+    assert "--balance-by-flops" in args
+    assert "--no-critic-optimizer-cpu-offload" in args
     assert "--allow-partial-train-step" in args
     assert "--observe-training-entropy" in args and args[args.index("--entropy-coef") + 1] == "0"
     for parameter, default in (("temperature", "1.0"), ("top-p", "1.0"), ("top-k", "-1")):
@@ -435,3 +437,27 @@ def test_terminus_explicit_gpu_reservations():
     args = ScriptArgs(num_nodes=2, trainer_num_nodes=1, trainer_gpus_per_node=4, eval_num_gpus=1)
     _recipe._validate(args)
     assert args.rollout_num_gpus == 11
+
+
+def test_terminus_flops_balance_places_whole_episodes():
+    from miles.ray.rollout.train_data_conversion import split_full_history_shards
+    from miles.utils.flops_utils import calculate_fwd_flops
+    from tests.fast.utils.test_dp_schedule import make_args, make_tp
+
+    lengths = [38, 83, 77, 24, 55, 85, 68, 88]
+    critic = dict(tokens=[range(n) for n in lengths], response_lengths=[2] * 8, rollout_ids=list(range(8)))
+    spans = [(ep, turn, 1) for ep in range(8) for turn in range(2)]
+    actor = dict(tokens=[[1, 2]] * 16, response_lengths=[1] * 16, rollout_ids=[ep for ep, _, _ in spans])
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=1000, balance_data=True)
+    args.critic_context_mode, args.global_batch_size, args.seed = "full_detach", 8, 42
+    gaps = []
+    for balance_by_flops in (False, True):
+        args.balance_by_flops = balance_by_flops
+        actors, critics = split_full_history_shards(args, actor, critic, spans, make_tp(dp_size=2), rollout_id=0)
+        assert sorted(ep for shard in critics for ep in shard["partition"]) == list(range(8))
+        for a, c in zip(actors, critics, strict=True):
+            assert len(c["partition"]) == 4
+            assert set(a["rollout_ids"]) == set(c["rollout_ids"])
+        costs = [calculate_fwd_flops([len(row) for row in c["tokens"]], args) for c in critics]
+        gaps.append(abs(costs[0] - costs[1]))
+    assert gaps[1] < gaps[0]

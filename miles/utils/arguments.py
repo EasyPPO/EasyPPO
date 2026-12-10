@@ -1734,6 +1734,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             )
 
             parser.add_argument(
+                "--critic-optimizer-cpu-offload",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="Allow the critic to inherit optimizer CPU offload. Disable to keep its optimizer on GPU.",
+            )
+            parser.add_argument(
                 "--critic-return-std-floor",
                 type=float,
                 default=None,

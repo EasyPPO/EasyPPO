@@ -266,7 +266,7 @@ def _compute_critic_trainer(args, *, policy: MegatronTrainerConfig) -> MegatronT
 
 
 def _compute_critic_overrides(args) -> dict[str, Any]:
-    return {
+    overrides = {
         "kl_coef": 0,
         "use_opd": False,
         "disable_param_buffers_cpu_backup": False,
@@ -275,6 +275,9 @@ def _compute_critic_overrides(args) -> dict[str, Any]:
         "lr": args.critic_lr,
         "lr_warmup_iters": args.critic_lr_warmup_iters,
     }
+    if not getattr(args, "critic_optimizer_cpu_offload", True):
+        overrides.update(optimizer_cpu_offload=False, overlap_cpu_optimizer_d2h_h2d=False)
+    return overrides
 
 
 def _resolve_raw_megatron_config(value: str | None) -> "_RawMegatronConfig | None":
@@ -318,6 +321,7 @@ def compute_trainer_args(args: Namespace, trainer: MegatronTrainerConfig) -> Nam
     ans = copy.deepcopy(args)
     ans.trainer_id = trainer.trainer_id
     ans.trainer_model_id = trainer.model_id
+    ans.trainer_role = trainer.role
 
     for key, value in trainer.overrides.items():
         assert hasattr(ans, key), (

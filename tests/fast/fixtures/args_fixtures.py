@@ -15,6 +15,8 @@ from miles.utils.run_uuid import RUN_UUID_LENGTH
 # extras, so nothing else would put them on the namespace
 _TRAIN_BACKEND_DEFAULTS: dict[str, Any] = dict(
     disable_param_buffers_cpu_backup=False,
+    optimizer_cpu_offload=False,
+    overlap_cpu_optimizer_d2h_h2d=False,
     lr_warmup_iters=None,
     load=None,
     ckpt_step=None,

@@ -459,7 +459,8 @@ def test_packed_metadata_ingress_freezes_segment_lengths_for_recompute():
 
 
 @pytest.mark.parametrize("mode", ["shared", "actor-summary", "full_detach"])
-def test_qwen_spec_only_installs_memory_core_for_full_detach(mode):
+@pytest.mark.parametrize("role", [None, "actor", "critic"])
+def test_qwen_spec_only_installs_memory_core_for_full_detach(mode, role):
     path = ROOT / "miles_plugins/models/qwen3_5.py"
     node = next(node for node in ast.parse(path.read_text()).body if getattr(node, "name", None) == "get_qwen3_5_spec")
     native_core, memory_core, linear_attention = object(), object(), object()
@@ -493,9 +494,106 @@ def test_qwen_spec_only_installs_memory_core_for_full_detach(mode):
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
     config = SimpleNamespace(num_layers=2, pipeline_model_parallel_layout=None)
     args = SimpleNamespace(num_experts=0, hf_checkpoint="unused", critic_context_mode=mode)
+    if role is not None:
+        args.trainer_role = role
     result = namespace["get_qwen3_5_spec"](args, config, None)
     assert result.layer_specs[0].submodules.self_attention.module is linear_attention
     core = result.layer_specs[1].submodules.self_attention.submodules.core_attention
-    if mode == "actor-summary":
+    if mode == "shared":
+        assert core is native_core
+    elif mode == "full_detach" and role != "actor":
+        assert core is memory_core
+    else:
         assert core is namespace["QwenCausalDotProductAttention"]
-    assert (core is memory_core) == (mode == "full_detach")
+
+
+def _reference_varlen_kernels(calls):
+    # Use the kernel contract explicitly: the diagonal backward consumes the
+    # full softmax normalizer and output even though it visits fewer pairs.
+    def blocks(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, causal):
+        assert causal and cu_seqlens_q.dtype == torch.int32 and torch.equal(cu_seqlens_q, cu_seqlens_k)
+        assert int(cu_seqlens_q.diff().max()) == max_seqlen_q == max_seqlen_k
+        assert all(t.is_contiguous() and t.storage_offset() == 0 for t in (q, k, v))
+        groups = q.shape[1] // k.shape[1]
+        for a, b in zip(cu_seqlens_q.tolist()[:-1], cu_seqlens_q.tolist()[1:], strict=True):
+            idx = slice(a, b)
+            qb, kb, vb = (t[idx].transpose(0, 1) for t in (q, k, v))
+            kb, vb = (t.repeat_interleave(groups, dim=0) for t in (kb, vb))
+            scores = (qb @ kb.mT) * softmax_scale
+            yield idx, qb, kb, vb, scores.masked_fill(torch.ones_like(scores, dtype=torch.bool).triu(1), -torch.inf)
+
+    def forward(q, k, v, *, return_lse, **kwargs):
+        calls.append(("fwd", return_lse, kwargs["cu_seqlens_q"].tolist()))
+        out, lse = [], []
+        for _, _, _, vb, scores in blocks(q, k, v, **kwargs):
+            out.append((scores.softmax(-1) @ vb).transpose(0, 1))
+            lse.append(scores.logsumexp(-1))
+        return torch.cat(out), torch.cat(lse, dim=1) if return_lse else None
+
+    def backward(q, k, v, out, dout, lse, **kwargs):
+        calls.append(("bwd", kwargs["cu_seqlens_q"].tolist()))
+        dq, dk, dv = (torch.empty_like(t) for t in (q, k, v))
+        for idx, qb, kb, vb, scores in blocks(q, k, v, **kwargs):
+            prob = (scores - lse[:, idx, None]).exp()
+            dy, y = (t[idx].transpose(0, 1) for t in (dout, out))
+            ds = prob * ((dy @ vb.mT) - (dy * y).sum(-1, keepdim=True)) * kwargs["softmax_scale"]
+            dq[idx] = (ds @ kb).transpose(0, 1)
+            for grad, expanded in ((dk, ds.mT @ qb), (dv, prob.mT @ dy)):
+                grad[idx] = expanded.reshape(k.shape[1], -1, *expanded.shape[1:]).sum(1).transpose(0, 1)
+        return dq, dk, dv
+
+    return forward, backward
+
+
+@pytest.mark.parametrize("mode", ["values", "single_segment", "detached"])
+@pytest.mark.parametrize("stride", [1, 2])
+def test_varlen_checkpoint_matches_reference(monkeypatch, mode, stride):
+    detached = mode == "detached"
+    layer = _memory_attention()
+    calls = []
+    monkeypatch.setattr(layer, "_fa4_kernels", lambda *args: _reference_varlen_kernels(calls))
+    packed = _packed(((2, 1, 3), (3,), (2, 3)), padding=2)
+    packed.cu_seqlens_kv = packed.cu_seqlens_q.clone()
+    packed.max_seqlen_q = packed.max_seqlen_kv = 6
+    episodes = list(packed.cu_seqlens_host)
+    if mode == "values":
+        packed.critic_segment_lengths = None
+    elif mode == "single_segment":
+        packed.critic_segment_lengths = ((6,), (3,), (5,))
+    generator = torch.Generator().manual_seed(78)
+    inputs = [torch.randn(17, h, 4 * stride, dtype=torch.double, generator=generator)[1:, :, ::stride]
+              .requires_grad_() for h in (4, 2, 2)]
+    segments = memory_segments(packed, 16)
+    if detached:
+        ref = detached_attention(*inputs, segments, _attention)
+    else:
+        ref = torch.cat([_attention(*(x[a:b] for x in inputs)) for a, b in zip(episodes[:-1], episodes[1:])])
+    probe = torch.randn(ref.shape, dtype=ref.dtype, generator=generator)
+    expected = torch.autograd.grad(ref, inputs, probe)
+
+    def forward(*values):
+        return layer(*values, None, _Mask.causal, packed_seq_params=packed)
+
+    replay = checkpoint(forward, *inputs, use_reentrant=True)
+    torch.testing.assert_close(replay, ref.flatten(1), rtol=1e-12, atol=1e-12)
+    replay.backward(probe.flatten(1))
+    for x, grad in zip(inputs, expected, strict=True):
+        torch.testing.assert_close(x.grad, grad, rtol=1e-12, atol=1e-12)
+    assert calls == [
+        ("fwd", False, episodes), ("fwd", True, episodes), ("bwd", episodes),
+        *([("bwd", [0, 2, 3, 6, 9, 11, 14, 16])] if detached else []),
+    ]
+
+
+def test_linear_for_last_layer_marks_weight_and_bias_sequence_parallel():
+    cls = _load_class(
+        "miles/backends/megatron_utils/model_provider.py",
+        "LinearForLastLayer",
+        dict(torch=torch, TransformerConfig=object, Literal=object, tensor_parallel=None),
+    )
+    sp_layer = cls(8, 1, config=SimpleNamespace(sequence_parallel=True), bias=True)
+    assert getattr(sp_layer.weight, "sequence_parallel", False) is True
+    assert getattr(sp_layer.bias, "sequence_parallel", False) is True
+    no_sp_layer = cls(8, 1, config=SimpleNamespace(sequence_parallel=False), bias=True)
+    assert getattr(no_sp_layer.weight, "sequence_parallel", False) is False
+    assert getattr(no_sp_layer.bias, "sequence_parallel", False) is False

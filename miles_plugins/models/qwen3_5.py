@@ -116,7 +116,7 @@ def get_qwen3_5_spec(args, config, vp_stage):
         elif getattr(args, "critic_context_mode", "shared") in ("full_detach", "actor-summary"):
             core = (
                 DetachedMemoryDotProductAttention
-                if args.critic_context_mode == "full_detach"
+                if args.critic_context_mode == "full_detach" and getattr(args, "trainer_role", "critic") == "critic"
                 else QwenCausalDotProductAttention
             )
             layer_specs = copy.deepcopy(transformer_layer_spec.layer_specs[layer_id])

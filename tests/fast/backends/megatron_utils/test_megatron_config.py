@@ -949,6 +949,17 @@ class TestSynthesizedCriticTrainer:
         assert critic_args.load == str(critic_load) and critic_args.finetune
         assert not critic_args._initialize_critic_value_head
 
+    def test_gpu_optimizer_override_is_local_to_critic(self):
+        args = _make_args(use_critic=True, optimizer_cpu_offload=True, overlap_cpu_optimizer_d2h_h2d=True,
+                          critic_optimizer_cpu_offload=False)
+        actor, critic = [compute_trainer_args(args, trainer) for trainer in resolve_megatron_config(args).trainers]
+        assert (actor.trainer_role, actor.optimizer_cpu_offload, actor.overlap_cpu_optimizer_d2h_h2d) == (
+            "actor", True, True
+        )
+        assert (critic.trainer_role, critic.optimizer_cpu_offload, critic.overlap_cpu_optimizer_d2h_h2d) == (
+            "critic", False, False
+        )
+
     def test_the_actor_of_a_critic_run_keeps_its_own_checkpoint_and_schedule(self):
         """The two trainers share one command line, so a leaked critic override would retrain the actor."""
         args = _make_args(use_critic=True, save="/ckpt/run", load="/ckpt/run", critic_load="/ckpt/critic")
