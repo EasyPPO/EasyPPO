@@ -158,9 +158,10 @@ GPU (128 on the default allocation) and each TP1 eval engine runs at most 64 req
 Both critic modes drop draws whose complete chronological history exceeds the
 critic token budget, including on resume. Modal retries transient sandbox
 startup failures once. Training discards draws with trial infrastructure
-failures. The collector randomly selects 32 groups with at least 6 surviving
-draws each. Each optimizer step uses its actual trajectory count. The critic
-uses fewer steps if eight would leave a data-parallel rank empty. A batch
+failures. Among completed groups with at least 6 surviving draws each, the
+collector selects the 32 submitted earliest (`--async-data-buffer-selection submit_fifo`).
+Each optimizer step uses its actual trajectory count. The critic uses fewer steps if eight would leave a
+data-parallel rank empty. A batch
 smaller than the DP rank count is skipped. Each rank must fit the same number
 of nonempty microbatches within its token budget. Evaluation counts
 infrastructure failures as zero in mean reward and pass@k. Model decode

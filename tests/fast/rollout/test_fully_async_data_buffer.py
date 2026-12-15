@@ -853,16 +853,16 @@ async def test_legacy_prefetch_snapshot_salvages_only_fitting_episodes(tmp_path,
     assert buffer.get_metrics()["rollout/fully_async/critic_overlength_dropped"] == 1
 
 
-async def test_minimum_surviving_draws_and_fifo_order():
+async def test_minimum_surviving_draws_and_submission_order():
     buffer = _make_buffer(
         n_samples_per_prompt=12, rollout_batch_size=32, async_min_group_draws=6,
+        async_data_buffer_selection="submit_fifo",
         actor_num_nodes=1, actor_num_gpus_per_node=6, tensor_model_parallel_size=2,
         critic_context_mode="full_detach", critic_max_tokens_per_gpu=10, allow_partial_train_step=True,
     ).buffer
-    admitted_order = []
     for seq in reversed(range(34)):
         survivors = 5 if seq == 0 else 6 + seq % 7
-        draws = [Sample(group_index=seq, index=seq * 12 + i, status=Sample.Status.COMPLETED, reward=1)
+        draws = [Sample(submit_seq=seq, index=seq * 12 + i, status=Sample.Status.COMPLETED, reward=1)
                  for i in range(12)]
         for i, draw in enumerate(draws[survivors:]):
             if i % 2:
@@ -872,14 +872,12 @@ async def test_minimum_surviving_draws_and_fifo_order():
                 draw.metadata = {"terminal_infra_failure_type": "ConnectionError"}
         admitted = await buffer.put(DataBufferInput(draws, draws))
         assert admitted == (survivors >= 6)
-        if admitted:
-            admitted_order.append((seq, survivors))
 
     entries = await buffer.get(num_groups=32)
-    for (seq, survivors), entry in zip(admitted_order[:32], entries, strict=True):
-        assert [draw.index for draw in entry.group] == list(range(seq * 12, seq * 12 + survivors))
+    for seq, entry in zip(range(1, 33), entries, strict=True):
+        assert [draw.index for draw in entry.group] == list(range(seq * 12, seq * 12 + 6 + seq % 7))
     [remaining] = await buffer.get(num_groups=1)
-    assert remaining.prompt_group[0].group_index == admitted_order[32][0]
+    assert remaining.prompt_group[0].submit_seq == 33
 
 
 async def test_prefetched_batch_drops_undersized_group_within_token_budget():
@@ -900,6 +898,28 @@ async def test_prefetched_batch_drops_undersized_group_within_token_budget():
 
 
 class TestBufferSelection:
+    async def test_default_fifo_keeps_completion_order(self) -> None:
+        buffer = _make_buffer().buffer
+        for seq in [2, 0, 1]:
+            group = _make_finished_group(seq)
+            for sample in group:
+                sample.submit_seq = seq
+            await _put(buffer, group)
+
+        entries = await buffer.get(num_groups=2)
+        assert [entry.prompt_group[0].submit_seq for entry in entries] == [2, 0]
+
+    async def test_submit_fifo_keeps_completion_order_for_unstamped_groups_and_ties(self) -> None:
+        buffer = _make_buffer(async_data_buffer_selection="submit_fifo").buffer
+        for group_index, seq in [(4, 1), (8, -1), (3, 1), (6, -1), (9, 0)]:
+            group = _make_finished_group(group_index)
+            for sample in group:
+                sample.submit_seq = seq
+            await _put(buffer, group)
+
+        entries = await buffer.get(num_groups=5)
+        assert [entry.prompt_group[0].group_index for entry in entries] == [8, 6, 9, 4, 3]
+
     async def test_random_selection_matches_seeded_sample_and_preserves_order(self) -> None:
         import random
 

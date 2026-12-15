@@ -200,7 +200,7 @@ def main(default_mode=None):
             "--async-min-group-draws", "6",
             "--ppo-prompt-mean",
             "--normalize-advantages",
-            "--async-data-buffer-selection", "random",
+            "--async-data-buffer-selection", "submit_fifo",
             "--eval-max-concurrent-trials-per-gpu", str(args.eval_trials_per_gpu),
             *(("--eval-sglang-max-running-requests", str(args.eval_trials_per_gpu)) if args.eval_num_gpus else ()),
             *(("--use-distributed-post",) if opts.use_distributed_post else ()),

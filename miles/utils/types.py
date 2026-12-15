@@ -167,6 +167,7 @@ class Sample:
 
     group_index: int | None = None
     index: int | None = None
+    submit_seq: int = field(default=-1, kw_only=True)  # Unstamped prompts and pre-submit_seq checkpoints.
     lineage: SampleLineage | None = None
     # Rollout execution id; None falls back to ``index``. Compact / subagent
     # siblings must share it so the rollout is counted once.
@@ -445,7 +446,7 @@ class Sample:
     def reset_for_retry(self) -> None:
         """Reset generated outputs so the original prompt can be re-sampled.
 
-        Keeps identity / prompt fields (group_index, index, prompt, label,
+        Keeps identity / prompt fields (group_index, index, submit_seq, prompt, label,
         multimodal_inputs, metadata, generate_function_path, routing_key) and
         restores everything else to dataclass defaults.
         """

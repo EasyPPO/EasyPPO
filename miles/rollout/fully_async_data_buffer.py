@@ -55,11 +55,12 @@ def add_data_buffer_arguments(parser: ArgumentParser) -> None:
     parser.add_argument(
         "--async-data-buffer-selection",
         type=str,
-        choices=("fifo", "random"),
+        choices=("fifo", "submit_fifo", "random"),
         default="fifo",
         help=(
-            "How DefaultDataBuffer selects groups from the buffer when training consumes a batch. "
-            "'fifo' takes the oldest completed groups first; 'random' samples uniformly without replacement."
+            "Among completed groups, 'fifo' selects in completion order (default). "
+            "'submit_fifo' selects in rollout submission order, with unstamped groups first and ties in completion order. "
+            "'random' samples uniformly without replacement."
         ),
     )
     parser.add_argument("--async-min-group-draws", type=int, default=1,
@@ -177,9 +178,10 @@ class DefaultDataBuffer(DataBuffer):
         to aborted and stale groups: drop discards them, retry recycles their
         prompts for regeneration. Missing-reward and custom-filter rejections
         are discarded directly.
-    (3) selection: ``--async-data-buffer-selection`` chooses whether ``get`` takes
-        the oldest completed groups (``fifo``, default) or samples uniformly without
-        replacement (``random``, seeded by ``--rollout-seed``).
+    (3) ``--async-data-buffer-selection=fifo`` (default) selects groups in completion order.
+        ``submit_fifo`` selects completed groups by ascending ``submit_seq`` (earliest
+        submitted first). Unstamped groups (-1) come first and ties keep completion order.
+        ``random`` samples uniformly without replacement using ``--rollout-seed``.
     """
 
     def __init__(self, input: DataBufferConstructorInput):
@@ -188,7 +190,7 @@ class DefaultDataBuffer(DataBuffer):
 
         self._buffer: list[DataBufferInput] = []
         self._selection = getattr(args, "async_data_buffer_selection", "fifo")
-        if self._selection not in ("fifo", "random"):
+        if self._selection not in ("fifo", "submit_fifo", "random"):
             raise ValueError(f"Unsupported --async-data-buffer-selection: {self._selection!r}")
         self._rng = random.Random(getattr(args, "rollout_seed", 42))
         assert args.async_data_buffer_capacity_factor > 0
@@ -362,6 +364,8 @@ class DefaultDataBuffer(DataBuffer):
             while True:
                 # filters at retrieving sample: staleness filter
                 self._drop_stale(current_version)
+                if self._selection == "submit_fifo":
+                    self._buffer.sort(key=lambda entry: getattr(entry.prompt_group[0], "submit_seq", -1))
                 if self._batch_ready(num_groups):
                     if not self._allow_short_batch:
                         break

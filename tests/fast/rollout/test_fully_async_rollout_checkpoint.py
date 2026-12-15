@@ -12,7 +12,7 @@ from tests.fast.rollout.test_fully_async_rollout import FakeDataSource, make_arg
 from miles.backends.training_utils.model_companion import ModelCompanion, ModelCompanionSampleConsumptionUtils
 from miles.backends.training_utils.types import TrainStepOutcome
 from miles.rollout.base_types import RolloutFnTrainInput
-from miles.rollout.fully_async_data_buffer import DataBufferInput
+from miles.rollout.fully_async_data_buffer import DataBufferInput, UnusedReason
 from miles.rollout.fully_async_rollout import _RunningTask
 from miles.utils.arguments import _resolve_sample_ownership_check
 from miles.utils.audit_utils.event_analyzer.analyzer import run_sample_ownership_analysis
@@ -21,6 +21,7 @@ from miles.utils.audit_utils.event_logger.logger import EventLogger, get_event_l
 from miles.utils.audit_utils.event_logger.models import TrainGroupStepEndEvent
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
+from miles.utils.simple_checkpointer import save_simple_checkpoint
 from miles.utils.types import Sample, SampleLineage
 
 
@@ -270,3 +271,37 @@ async def test_a_group_blocked_in_put_is_restored_as_a_clean_retry(monkeypatch, 
     trained = [[sample.index for sample in group] for output in outputs for group in output.samples]
     assert trained == [[10, 11], [20, 21]]
     assert not restored._retry_buffer
+
+
+async def test_retry_keeps_submission_order_after_restore(monkeypatch, tmp_path: Path) -> None:
+    args = _checkpoint_args(tmp_path, async_data_buffer_selection="submit_fifo")
+    source = FakeDataSource(scripted=[make_group(i) for i in (7, 4, 2)])
+    fn = make_fn(monkeypatch, args, source)
+    first = await fn._submit_one_group()
+    second = await fn._submit_one_group()
+    await fn._output.put(second)
+    fn._running_tasks.clear()
+    fn._recycle(first.prompt_group, UnusedReason.ABORTED)
+    fn.save(tmp_path)
+
+    restored = make_fn(monkeypatch, args, source, generate=_generate_and_reward)
+    restored.load(tmp_path)
+    await restored._output.put(await restored._submit_one_group())
+    await restored._output.put(await restored._submit_one_group())
+    entries = await asyncio.wait_for(restored._output.get(num_groups=3), timeout=2)
+    assert [entry.prompt_group[0].group_index for entry in entries] == [7, 4, 2]
+    assert [[p.submit_seq for p in entry.prompt_group] for entry in entries] == [[0, 0], [1, 1], [2, 2]]
+
+
+async def test_restore_checkpoint_without_next_submit_seq(monkeypatch, tmp_path: Path) -> None:
+    buffered = make_group(7)
+    legacy = SimpleNamespace(retry_buffer=[], running=[], output=[DataBufferInput(buffered, buffered)])
+    save_simple_checkpoint(directory=tmp_path, data=legacy)
+
+    args = _checkpoint_args(tmp_path, async_data_buffer_selection="submit_fifo")
+    restored = make_fn(monkeypatch, args, FakeDataSource(scripted=[make_group(4)]))
+    restored.load(tmp_path)
+    await restored._output.put(await restored._submit_one_group())
+    entries = await asyncio.wait_for(restored._output.get(num_groups=2), timeout=2)
+    assert [entry.prompt_group[0].group_index for entry in entries] == [7, 4]
+    assert [[p.submit_seq for p in entry.prompt_group] for entry in entries] == [[-1, -1], [0, 0]]
