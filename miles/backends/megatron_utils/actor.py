@@ -699,7 +699,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
             )
 
-        compute_advantages_and_returns(self.args, rollout_data)
+        # Release cached forward buffers so NCCL has room for the critic update.
+        clear_memory()
+        compute_advantages_and_returns(self.args, rollout_data, defer_normalization=True)
         if getattr(self.args, "log_critic_explained_variance", False):
             log_critic_explained_variance(rollout_id, self.args, rollout_data)
         train_dump.save_debug_critic_values(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
@@ -779,6 +781,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         with inverse_timer("train_wait"), timer("train"):
             if self.args.compute_advantages_and_returns:
+                ran_forward_only = False
                 if "ref" in self.weights_backuper.backup_tags:
                     self._set_replay_stage("fallthrough")
                     self._switch_model("ref")
@@ -790,6 +793,7 @@ class MegatronTrainRayActor(TrainRayActor):
                             store_prefix="ref_",
                         )
                     )
+                    ran_forward_only = True
                 # Forward teacher model to get teacher_log_probs for Megatron-based OPD
                 if "teacher" in self.weights_backuper.backup_tags:
                     self._set_replay_stage("fallthrough")
@@ -802,6 +806,7 @@ class MegatronTrainRayActor(TrainRayActor):
                             store_prefix="teacher_",
                         )
                     )
+                    ran_forward_only = True
                 self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
                 if not skip_actor_forward_only and (
                     not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
@@ -820,9 +825,13 @@ class MegatronTrainRayActor(TrainRayActor):
                             store_prefix="",
                         )
                     )
+                    ran_forward_only = True
                     for m in all_replay_managers:
                         if self._use_rollout_replay(m):
                             m.clear_all_forward()
+
+                if ran_forward_only:
+                    clear_memory()
 
                 if self.args.use_critic:
                     if external_data is not None and get_parallel_state().is_pp_last_stage:

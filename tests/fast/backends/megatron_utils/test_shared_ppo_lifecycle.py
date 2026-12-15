@@ -614,6 +614,7 @@ def _patch_actor_reuse_dependencies(actor_module, monkeypatch, *, num_microbatch
         "get_data_iterator",
         lambda *_args: ([Namespace(micro_batch_indices=None, micro_batch_size=1)], num_microbatches),
     )
+    monkeypatch.setattr(actor_module, "clear_memory", Mock())
     monkeypatch.setattr(actor_module, "compute_advantages_and_returns", Mock())
     monkeypatch.setattr(actor_module, "log_train_advantage_computation_event", Mock())
     monkeypatch.setattr(actor_module, "log_rollout_data", Mock())
@@ -654,6 +655,7 @@ def test_actor_logprob_forward_is_explicit_single_step_opt_in(
     worker._train_actor(7, rollout_data, witness_info=None, attempt=0)
 
     assert worker._compute_log_prob.call_count == int(not skip_actor_forward_only and not use_rollout_logprobs)
+    assert actor_module.clear_memory.call_count == worker._compute_log_prob.call_count
     actor_module.compute_advantages_and_returns.assert_called_once_with(worker.args, rollout_data, defer_normalization=False)
     train_call = actor_module.train.call_args
     assert train_call.args[6] is rollout_data["num_rollouts"]
@@ -671,10 +673,15 @@ def test_skip_actor_forward_only_preserves_reference_teacher_and_training_forwar
     }
     _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[1])
     rollout_data = {"num_rollouts": [1], "total_lengths": [1]}
+    steps = Mock()
+    steps.attach_mock(worker._compute_log_prob, "forward")
+    steps.attach_mock(actor_module.clear_memory, "clear_memory")
+    steps.attach_mock(actor_module.compute_advantages_and_returns, "advantages")
 
     worker._train_actor(7, rollout_data, witness_info=None, attempt=0)
 
     assert [call.kwargs["store_prefix"] for call in worker._compute_log_prob.call_args_list] == ["ref_", "teacher_"]
+    assert [name for name, _, _ in steps.mock_calls] == ["forward", "forward", "clear_memory", "advantages"]
     actor_module.train.assert_called_once()
 
 
@@ -801,6 +808,7 @@ def _patch_shared_train_helpers(actor_module: Any, monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(object_store, "_INSTANCE", object_store.RayObjectStore(frees_objects=False))
     monkeypatch.setattr(actor_module, "all_replay_managers", [])
     monkeypatch.setattr(actor_module, "get_data_iterator", lambda *_args, **_kwargs: (object(), [1]))
+    monkeypatch.setattr(actor_module, "clear_memory", Mock())
     monkeypatch.setattr(actor_module, "compute_advantages_and_returns", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(actor_module, "train", lambda *_args, **_kwargs: TrainStepOutcome.NORMAL)
     monkeypatch.setattr(actor_module, "get_parallel_state", lambda: SimpleNamespace(is_pp_last_stage=True))

@@ -15,7 +15,7 @@ from miles.backends.training_utils.data.rollout import get_critic_train_schedule
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState, set_parallel_state
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.utils import object_store
-from miles.utils.timer import timer
+from miles.utils.timer import Timer, timer
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -183,13 +183,18 @@ def test_native_critic_fixes_all_old_values_before_four_preplanned_updates(monke
         assert _drain(iterators, counts) == [[[3]], [[0]], [[2]], [[1]]]
         return {"values": old_values}
 
-    def advantages(_args, rollout_data):
+    def clear_memory():
+        assert "critic_get_values" not in Timer().start_time
+        events.append("clear-memory")
+
+    def advantages(_args, rollout_data, *, defer_normalization):
+        assert defer_normalization is True
         events.append("all-returns")
         assert rollout_data["values"] is old_values
 
     def train(_rollout, _model, _optimizer, _scheduler, iterators, counts, rollouts, **_kwargs):
         assert worker.args.loss_type == "value_loss" and counts == rollouts == [1] * 4
-        assert events == ["all-old-values", "all-returns"]
+        assert events == ["all-old-values", "clear-memory", "all-returns"]
         for step, microbatches in enumerate(_drain(iterators, counts)):
             events.append(f"update-{step}")
             assert data["values"] is old_values
@@ -207,6 +212,7 @@ def test_native_critic_fixes_all_old_values_before_four_preplanned_updates(monke
         "get_parallel_state": lambda: SimpleNamespace(is_pp_last_stage=True),
         "forward_only": forward,
         "get_values": object(),
+        "clear_memory": clear_memory,
         "compute_advantages_and_returns": advantages,
         "train_dump": SimpleNamespace(save_debug_critic_values=lambda *a, **k: None),
         "train": train,
@@ -218,7 +224,7 @@ def test_native_critic_fixes_all_old_values_before_four_preplanned_updates(monke
     output = namespace["_train_critic"](worker, rollout_id=7, rollout_data=data)
     with store.get(output.values) as stored:
         assert [value.item() for value in stored["values"]] == [3.0, 1.0, 4.0, 2.0]
-    assert events == ["all-old-values", "all-returns", "update-0", "update-1", "update-2", "update-3"]
+    assert events == ["all-old-values", "clear-memory", "all-returns", "update-0", "update-1", "update-2", "update-3"]
 
 
 def test_prompt_mean_scales_segmented_ppo_advantages_after_masking(monkeypatch):

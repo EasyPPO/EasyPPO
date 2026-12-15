@@ -195,7 +195,6 @@ def main(default_mode=None):
             "--log-multi-turn",
             "--balance-data",
             "--balance-by-flops",
-            "--no-critic-optimizer-cpu-offload",
             "--allow-partial-train-step",
             "--async-min-group-draws", "6",
             "--ppo-prompt-mean",
