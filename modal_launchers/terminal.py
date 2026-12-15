@@ -229,10 +229,12 @@ def main(
     wandb_secret: str = "wandb-personal",
     wandb_entity: str = "nan-playground",
     save_interval: int = TerminalConfig.save_interval,
+    nodes: int = TerminalConfig.nodes,
 ):
     config = TerminalConfig(
         run_id=run_id,
         mode=mode,
+        nodes=nodes,
         gpu=gpu,
         wandb_secret=wandb_secret,
         wandb_entity=wandb_entity,

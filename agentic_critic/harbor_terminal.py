@@ -7,8 +7,11 @@ in-process episode; no global registry or external agent server is needed.
 import asyncio
 import logging
 import os
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+import yaml
 from harbor.agents.base import BaseAgent
 from harbor.models.task.config import TaskConfig as HarborTaskConfig
 from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig
@@ -30,6 +33,10 @@ class SandboxInfrastructureFailure(RuntimeError):
 
 
 _MODEL_ERROR_NOTE = "Miles model decode callback failed (outside sandbox isolation)"
+_FATAL_ERRORS = {
+    "AuthError", "PermissionDeniedError", "MissingExtraError", "ModuleNotFoundError",
+    "VersionError", "CancelledError", "KeyboardInterrupt", "SystemExit",
+}
 
 
 def _modal_trial_failure(error, location, *, starting):
@@ -37,10 +44,9 @@ def _modal_trial_failure(error, location, *, starting):
     message = error.exception_message
     trace = getattr(error, "exception_traceback", "")
     # Global failures must reach the owner even if Harbor serialized or wrapped them.
-    if _MODEL_ERROR_NOTE in trace or kind in {
-        "AuthError", "PermissionDeniedError", "MissingExtraError", "ModuleNotFoundError",
-        "VersionError", "CancelledError", "KeyboardInterrupt", "SystemExit",
-    } or any(f"modal.exception.{name}:" in trace for name in ("AuthError", "PermissionDeniedError")):
+    if _MODEL_ERROR_NOTE in trace or kind in _FATAL_ERRORS or any(
+        f"modal.exception.{name}:" in trace for name in ("AuthError", "PermissionDeniedError")
+    ):
         return None
     # The allowlist controls only whether a fresh sandbox is worth trying.
     transient = kind == "EnvironmentStartTimeoutError" or (
@@ -55,6 +61,36 @@ def _modal_trial_failure(error, location, *, starting):
             "service unavailable", "too many requests", "gateway timeout",
         ))
     return SandboxInfrastructureFailure(kind, f"{location}: {message}", retry_start=starting and transient)
+
+
+def _docker_trial_failure(error, location, *, starting):
+    kind = error.exception_type
+    message = error.exception_message
+    trace = getattr(error, "exception_traceback", "")
+    # asyncio.wait_for implements timeouts by cancelling the awaited task. Only
+    # a top-level CancelledError represents cancellation in a timeout traceback.
+    wrapped = {line.partition(":")[0].rsplit(".", 1)[-1] for line in trace.splitlines()}
+    detail = message.lower()
+    if (kind in _FATAL_ERRORS or _MODEL_ERROR_NOTE in trace or wrapped & (_FATAL_ERRORS - {"CancelledError"})
+            or ("permission denied" in detail and "docker.sock" in detail)):
+        return None
+    transient = kind in {
+        "EnvironmentStartTimeoutError", "TimeoutError", "ConnectionError", "ConnectionResetError",
+        "ConnectionRefusedError", "ReadTimeout", "ConnectTimeout", "PoolTimeout",
+    } or any(text in detail for text in (
+        "timed out", "i/o timeout", "tls handshake timeout", "connection timeout", "pool timeout", "socket timeout",
+        "connection reset", "connection refused", "cannot connect to the docker daemon", "address already in use",
+        "all predefined address pools have been fully subnetted", "could not find an available, non-overlapping",
+        "temporary failure in name resolution", "context deadline exceeded",
+    ))
+    return SandboxInfrastructureFailure(kind, f"{location}: {message}", retry_start=starting and transient)
+
+
+def _starting_environment(result):
+    return (
+        result is not None and result.environment_setup is not None
+        and result.agent_setup is None and result.agent_execution is None
+    )
 
 
 class MiniSweTerminalAgent(BaseAgent):
@@ -126,6 +162,9 @@ async def run_trial(
     max_agent_timeout_sec: float | None = None,
     memory_mb: int | None = None,
     docker_compose: tuple[str, ...] = (),
+    cpu_only: bool = False,
+    docker_runtime: str | None = None,
+    docker_pids_limit: int | None = None,
     judge_url: str | None = None,
     agent_protocol: str = "terminal",
     fcs_max_submissions: int = DEFAULT_MAX_SUBMISSIONS,
@@ -214,17 +253,42 @@ async def run_trial(
             # Keep the optional Modal backend's validated DinD transport.
             env={"COMPOSE_BAKE": "false"} if environment == "modal" else {},
             override_memory_mb=memory_mb,
+            override_gpus=0 if cpu_only else None,
             kwargs=environment_kwargs,
             extra_docker_compose=[Path(path) for path in docker_compose],
         ),
     )
+    with ExitStack() as stack:
+        if environment == "docker" and (docker_runtime is not None or docker_pids_limit is not None):
+            service = {}
+            if docker_runtime is not None:
+                service["runtime"] = docker_runtime
+            if docker_pids_limit is not None:
+                service["pids_limit"] = docker_pids_limit
+            directory = stack.enter_context(TemporaryDirectory(prefix="easyppo-compose-"))
+            overlay = Path(directory) / "compose.yaml"
+            overlay.write_text(yaml.safe_dump({"services": {"main": service}}))
+            trial_config.environment.extra_docker_compose.append(overlay)
+        return await _run_harbor_trial(
+            trial_config, environment=environment, tokenizer=tokenizer, decode=decode, config=config,
+            terminus=terminus, evaluation=evaluation, episode_budget_notices=episode_budget_notices,
+            metadata=metadata, agent_protocol=agent_protocol, fcs_max_submissions=fcs_max_submissions,
+            fcs_max_turns=fcs_max_turns,
+        )
+
+
+async def _run_harbor_trial(
+    trial_config, *, environment, tokenizer, decode, config, terminus, evaluation, episode_budget_notices,
+    metadata, agent_protocol, fcs_max_submissions, fcs_max_turns,
+):
+    classify = {"docker": _docker_trial_failure, "modal": _modal_trial_failure}.get(environment)
     try:
         trial = await Trial.create(trial_config)
     except Exception as exc:
-        if environment == "modal":
-            failure = _modal_trial_failure(ExceptionInfo.from_exception(exc), task_path, starting=False)
+        if classify:
+            failure = classify(ExceptionInfo.from_exception(exc), trial_config.task.path, starting=environment == "docker")
             if failure is not None:
-                logging.getLogger(__name__).exception("Could not initialize Modal trial for %s", task_path)
+                logging.getLogger(__name__).exception("Could not initialize %s trial for %s", environment, trial_config.task.path)
                 raise failure from exc
         raise
 
@@ -237,7 +301,7 @@ async def run_trial(
 
     trial.agent.bind(
         tokenizer=tokenizer,
-        decode=model_decode if environment == "modal" else decode,
+        decode=model_decode,
         config=config,
         **({"episode_budget_notices": episode_budget_notices, "evaluation": evaluation} if terminus else {}),
     )
@@ -273,22 +337,31 @@ async def run_trial(
     try:
         result = await trial.run()
     except Exception as exc:
-        if environment == "modal":
-            failure = _modal_trial_failure(ExceptionInfo.from_exception(exc), trial.paths.trial_dir, starting=False)
+        if classify:
+            # Harbor records setup failures in the result. A direct exception
+            # may also come from teardown or before the result is initialized.
+            starting = False
+            if environment == "docker":
+                try:
+                    partial_result = trial.result
+                except (AttributeError, RuntimeError):
+                    partial_result = None
+                starting = _starting_environment(partial_result) or type(exc).__name__ == "EnvironmentStartTimeoutError"
+            failure = classify(ExceptionInfo.from_exception(exc), trial.paths.trial_dir, starting=starting)
             if failure is not None:
-                logging.getLogger(__name__).exception("Modal trial failed at %s", trial.paths.trial_dir)
+                logging.getLogger(__name__).exception("%s trial failed at %s", environment, trial.paths.trial_dir)
                 raise failure from exc
         raise
     trace = trial.agent.trace
     if result.exception_info is not None:
         error = result.exception_info
-        if error.exception_type == "AgentTimeoutError" and (terminus or result.verifier_result is not None):
+        if (error.exception_type == "AgentTimeoutError" and (terminus or result.verifier_result is not None)
+                and _MODEL_ERROR_NOTE not in getattr(error, "exception_traceback", "")):
             trace.exit_status = "AgentTimeoutError"
             trace.truncated = True
         else:
-            if environment == "modal":
-                starting = result.environment_setup is not None and result.agent_setup is None and result.agent_execution is None
-                failure = _modal_trial_failure(error, trial.paths.trial_dir, starting=starting)
+            if classify:
+                failure = classify(error, trial.paths.trial_dir, starting=_starting_environment(result))
                 if failure is not None:
                     raise failure
             raise RuntimeError(
@@ -298,7 +371,7 @@ async def run_trial(
         return trace, {}, str(trial.paths.trial_dir)
     if result.verifier_result is None or result.verifier_result.rewards is None:
         message = f"Harbor trial {trial.paths.trial_dir} returned no verifier reward"
-        if environment == "modal":
+        if classify:
             raise SandboxInfrastructureFailure("MissingVerifierReward", message)
         raise RuntimeError(message)
     return trace, result.verifier_result.rewards, str(trial.paths.trial_dir)

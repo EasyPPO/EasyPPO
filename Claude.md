@@ -64,7 +64,7 @@ with `--model-size 9b`.
 ### Set shared paths
 
 Run from the repository root. Replace `/shared/easyppo` with a writable mount
-visible at the same path on the training, rollout and evaluation nodes.
+visible at the same path on the GPU nodes and any dedicated CPU trial workers.
 
 ```bash
 export TB_ROOT=/shared/easyppo
@@ -104,7 +104,7 @@ Use `du --inodes --max-depth=3 "$DATA_DIR"` to verify the reclaimed inode
 count. If FCS training is needed again, regenerate its prepared data with the
 FCS instructions above; do not delete the tracked Frontier-CS source checkout.
 
-Configure Modal credentials on the rollout and evaluation workers. Prepare
+For Modal sandboxes, configure Modal credentials on the trial workers. Prepare
 both datasets once on the shared mount, starting with a new
 `$DATA_DIR/harbor/agentpick-csk4gby2` directory path.
 
@@ -136,16 +136,68 @@ The 89 rows in `tb21.eval.jsonl` point to tasks under
 Dockerfile and checks `tmux -V` at build time. Rerunning the TB2.1 command
 reuses the prepared task tree and rewrites `tb21.eval.jsonl`.
 
-**Configure.** The two launchers use the same asynchronous PPO recipe.
-Each GPU node runs 32 persistent training trial workers and 4 separate
-evaluation trial workers, each reserving one Ray CPU. Allocate 64 CPUs per
-training node. Dedicated evaluation admits 64 in-flight trials per evaluation
-GPU (128 on the default allocation) and each TP1 eval engine runs at most 64 requests.
+**GPU allocation.** The node count and critic context determine the default
+split. Actor and critic share the trainer GPUs. Trainer TP defaults
+to 2 with sequence parallelism. Rollout and evaluation use one GPU per engine.
+
+| GPU allocation | Critic context | Trainer (nodes × GPUs) | Training rollout | Dedicated eval |
+|---|---|---|---:|---:|
+| 2 × 8 (16 GPUs) | `full_detach` (full history) | 8 (1 × 8), TP2 × DP4 | 6 | 2 |
+| 2 × 8 (16 GPUs) | `actor-summary` | 6 (1 × 6), TP2 × DP3 | 8 | 2 |
+| 4 × 8 (32 GPUs) | `full_detach` (full history) | 16 (2 × 8), TP2 × DP8 | 12 | 4 |
+| 4 × 8 (32 GPUs) | `actor-summary` | 12 (2 × 6), TP2 × DP6 | 16 | 4 |
+
+Set trainer capacity with `--trainer-num-nodes`, `--trainer-gpus-per-node`
+and `--tensor-model-parallel-size`. Reserve evaluation GPUs with `--eval-num-gpus`.
+
+**Sandbox concurrency and host sizing.** Trial worker placement determines where Docker runs.
+
+- **Modal (default)** places lightweight trial workers on the GPU nodes. They orchestrate sandboxes running remotely in the Modal cloud.
+- **Local Docker with `--terminal-worker-placement gpu` (default)** load-balances trials across all GPU nodes, including trainer nodes. Each worker starts containers on its own host.
+- **Local Docker with `--terminal-worker-placement cpu`** runs containers exclusively on dedicated Ray nodes advertising zero GPUs. GPU nodes stay free of trial containers.
+
+`--async-max-concurrent-samples` sets the cluster-wide training cap. Docker defaults
+to 64 × the number of GPU nodes. Modal defaults to 600. `--eval-trials-per-gpu`
+sets both the in-flight trial cap and the SGLang request limit per eval GPU.
+The combined cap sizes hosts for overlapping training and evaluation. Training
+admits whole groups of 12, so the table also shows how many draws fit.
+
+| GPU nodes | Sandbox placement | Hardware per host | Training cap (active) | Eval cap (per GPU × GPUs) | Combined cap |
+|---|---|---|---:|---:|---:|
+| 2 × 8 | Modal, remote | 64 vCPU / 1 TiB per GPU node | 600 | 100 × 2 | 800 |
+| 4 × 8 | Modal, remote | 64 vCPU / 1 TiB per GPU node | 600 | 100 × 4 | 1,000 |
+| 2 × 8 | Docker on GPU nodes, defaults | 128 vCPU / 1 TiB / 1–2 TB NVMe | 128 (120) | 16 × 2 | 160 (80/node) |
+| 4 × 8 | Docker on GPU nodes, defaults | 128 vCPU / 1 TiB / 1–2 TB NVMe | 256 (252) | 16 × 4 | 320 (80/node) |
+| 2 × 8 | Docker on GPU nodes, explicit caps | 256 vCPU / 2 TiB / 1–2 TB NVMe | 256 (252) | 32 × 2 | 320 (160/node) |
+| 4 × 8 | Docker on GPU nodes, explicit caps | 256 vCPU / 2 TiB / 1–2 TB NVMe | 512 (504) | 32 × 4 | 640 (160/node) |
+| 2 × 8 | Docker on dedicated CPU nodes, explicit caps | 4–6 CPU nodes, each with 128–192 vCPU / 512 GiB–1 TiB / 2 TB NVMe | 600 | 100 × 2 | 800 |
+
+On four nodes the Modal defaults fit a 1,000-sandbox quota. With quota for 1,600
+concurrent sandboxes, the recipe can use `--async-max-concurrent-samples 1200`
+and keep 400 eval slots.
+
+Size each Docker host's image cache for roughly 631 task images and their
+layers (542 AgentPick + 89 TB2.1). Actual concurrency depends on task CPU,
+memory and disk usage. Each persistent trial worker reserves one Ray CPU and
+can own multiple trials. Modal defaults to 32 training and 4 eval workers per
+selected node. Docker defaults to 8 and 4. Set these with
+`--terminal-train-workers-per-node` and `--terminal-eval-workers-per-node`.
+`--terminal-worker-max-concurrency` caps concurrent calls per worker within
+its role. Use `--terminal-worker-placement all` to include every node advertising CPU.
+
+**Local Docker setup.** `--terminal-environment docker` runs Harbor on the
+selected Ray workers. The launcher sets `override_gpus=0` and applies
+`pids_limit=1024` to the main task container. Use `--docker-pids-limit 0`
+to omit that limit, `--terminal-memory-mb` to override task memory, and
+repeat `--terminal-docker-compose PATH` to add Compose overlays in order.
+
+- On each selected worker, run `docker info` and `docker compose version` as the Ray user. If Ray runs in Docker with the host daemon, give the Ray container access to the daemon socket and bind-mount the task and trial paths (including the node-local `/tmp` staging paths) at identical absolute paths. Docker resolves bind mounts on the daemon host. [Docker bind mounts](https://docs.docker.com/engine/storage/bind-mounts/)
+- Size `default-address-pools` in `/etc/docker/daemon.json` for peak simultaneous Compose networks per host plus headroom. The defaults allow roughly 30 networks. Select subnets that avoid host and cluster routes. Check inotify watches and instances, conntrack capacity, and file descriptor limits (`ulimit -n`) for the planned concurrency. [Docker subnet allocation](https://docs.docker.com/engine/network/#subnet-allocation)
+- For stronger user-space kernel isolation, install and register the gVisor OCI runtime on each selected Docker host. Confirm `runsc` appears in `docker info`, then pass `--docker-runtime runsc`. Its default systrap platform runs without `/dev/kvm`. [gVisor platforms](https://gvisor.dev/docs/user_guide/platforms/)
 
 | Setting | Default |
 |---|---|
-| GPU allocation | 2 nodes × 8 GPUs. Actor and critic share 6, training rollout uses 8, evaluation uses 2. Trainer TP2 with sequence parallelism (DP3 across the 6 shared GPUs). Override trainer TP with `--tensor-model-parallel-size`. Rollout and eval use one GPU per engine. |
-| Async rollout | 32 prompts × 12 trajectories per batch. The finished-group buffer holds six batches (192 groups). Concurrency cap 600 draws, 512 requests per training rollout engine. Ray actors handle HTTP POSTs by default (disable with `--no-use-distributed-post`). Weight publication uses `in_place`. Each training prompt group shares its own radix cache namespace. Maximum weight staleness is 5 updates. |
+| Async rollout | 32 prompts × 12 trajectories per batch. The finished-group buffer holds six batches (192 groups). Each training rollout engine serves up to 512 requests. Ray actors handle HTTP POSTs by default (disable with `--no-use-distributed-post`). Weight publication uses `in_place`. Each training prompt group shares its own radix cache namespace. Maximum weight staleness is 5 updates. |
 | Generation | Terminus-2 XML, up to 250 turns, 32,768 context tokens, up to 8,192 new tokens per action. Incremental tmux observations collapse repeated command and heredoc echo, keeping the closing line and any pending input visible. The episode budget is 102,400 generated tokens including summaries. Training warns when the remaining budget reaches or falls below 24,576 and 8,192 tokens. Other turns after the first warning show a one-line status. Evaluation omits budget notices. |
 | Compaction | At 24,576 context tokens, request a visible four-section handoff covering modified files, verified commands and results, unresolved errors, and the next check. Allow up to 6,144 new tokens including thinking. Resume with the original task, visible summary and, when available, the tails of the last visible action and observation (up to 2,000 and 4,000 characters, shortened to fit). An empty visible summary falls back to recent turns. Completion confirmations skip budget notices and defer compaction if at least 1,024 context tokens remain for the reply. |
 | Updates | 150 batches, first 30 critic-only. Eight critic updates of 48 trajectories each for a full batch (LR 5e-6, value clip 0.2, value loss coefficient 0.5). One actor update per subsequent batch (LR 2e-6, no warmup). |
@@ -156,7 +208,7 @@ GPU (128 on the default allocation) and each TP1 eval engine runs at most 64 req
 | Evaluation and checkpoints | Evaluate the base model, every 10 batches and at the final batch on 89 tasks × 5 trials (temperature 1.0, top-p 1.0, top-k -1, inherited from training). If two evaluations are still pending when another is due, wait for the oldest (do not lower `--eval-interval` to 5 on the 2-GPU eval allocation, where one 445-trial evaluation takes ~1.6 h and stalls training). Save every 5 batches and at the final batch. Background checkpoint writing is enabled by default (`--async-save --use-persistent-ckpt-worker`; pass `--no-async-save` to write synchronously). Evaluation-snapshot saves with a commit hook and the final save are synchronous. Keep the latest three complete actor, critic and rollout checkpoint sets plus the last critic-only checkpoint (step 29 by default). |
 
 Both critic modes drop draws whose complete chronological history exceeds the
-critic token budget, including on resume. Modal retries transient sandbox
+critic token budget, including on resume. Modal and Docker retry transient sandbox
 startup failures once. Training discards draws with trial infrastructure
 failures. Among completed groups with at least 6 surviving draws each, the
 collector selects the 32 submitted earliest (`--async-data-buffer-selection submit_fifo`).
@@ -192,6 +244,10 @@ no longer used.
 The full-detach critic reads chronological history with gradients detached at
 segment boundaries. The actor-summary critic reads the actor's summarized context.
 Reuse the same run ID and output directory to continue an interrupted run.
+For an older two-node `full_detach` run created with six trainer GPUs, pass
+`--trainer-num-nodes 1 --trainer-gpus-per-node 6` to the recipe to retain
+that topology. The separate `modal_launchers.terminal` entrypoint checks
+the saved allocation in `modal_run.json` and rejects a changed split for the same run ID.
 To branch from the critic-warmup checkpoint at step 29, use a fresh `--run-id`
 such as `tb21-9b-full-detach-from-step29` so the new curve identifies its source.
 Populate its `checkpoints` and `checkpoints_critic` directories with the step-29
@@ -202,12 +258,12 @@ actor, critic and rollout state. In the new copy, set both model trackers
 new W&B curve shows the first resumed training rollout at `rollout/step = 30`.
 
 ```bash
-TB=(
-  --num-nodes "${NUM_NODES:-2}" --num-gpus-per-node "${GPUS_PER_NODE:-8}"
+TB_PATHS=(
   --tasks-dir "$DATA_DIR/harbor" --model-dir "$MODEL_DIR" --output-dir "$RUN_DIR"
   --prompt-data "$DATA_DIR/harbor/agentpick-csk4gby2/train.jsonl"
   --eval-data "$DATA_DIR/tb21.eval.jsonl"
 )
+TB=("${TB_PATHS[@]}" --num-nodes "${NUM_NODES:-2}" --num-gpus-per-node "${GPUS_PER_NODE:-8}")
 ```
 
 ```bash
@@ -218,14 +274,43 @@ python -m examples.easyppo.terminus_full_detach "${TB[@]}" --run-id tb21-9b-full
 python -m examples.easyppo.terminus_actor_summary "${TB[@]}" --run-id tb21-9b-actor-summary
 ```
 
-Set trainer capacity with `--trainer-num-nodes` and `--trainer-gpus-per-node`.
-Reserve evaluation GPUs with `--eval-num-gpus`. Set `--max-tokens-per-gpu`
-for actor packs, `--critic-max-tokens-per-gpu` for critic packs and the
-chronological history limit, and `--async-max-concurrent-samples` for the
-rollout concurrency cap.
+For four 8-GPU nodes, pass `--num-nodes 4` to either recipe.
 
-To provision the default two B200 nodes through Modal, add `--launch-modal`
-to either training command above, plus `--modal-volume NAME --modal-mount "$TB_ROOT"`.
+```bash
+python -m examples.easyppo.terminus_full_detach "${TB_PATHS[@]}" --num-nodes 4 --run-id tb21-full-detach-4n
+```
+
+To provision the same layout with the standalone Modal launcher, use its `--nodes`
+option (2, 4 or 8). Select `--mode actor-summary` for the other critic.
+
+```bash
+uv run --no-sync modal run --env YOUR_MODAL_ENV -d -m modal_launchers.terminal \
+  --nodes 4 --run-id tb21-modal-full-detach-4n --action all
+```
+
+These commands use Modal sandboxes. The following command runs local Docker on the GPU nodes.
+
+```bash
+python -m examples.easyppo.terminus_full_detach "${TB[@]}" \
+  --terminal-environment docker --run-id tb21-docker
+```
+
+For dedicated CPU workers, join the CPU nodes to the same Ray cluster with
+zero advertised GPUs. Install the worker dependencies and mount the shared
+paths on every node. Run from the existing Ray head and count only GPU nodes
+in `--num-nodes`. This example selects gVisor and the 800-trial sizing target.
+
+```bash
+MILES_SCRIPT_EXTERNAL_RAY=1 python -m examples.easyppo.terminus_full_detach "${TB[@]}" \
+  --terminal-environment docker --terminal-worker-placement cpu --docker-runtime runsc \
+  --async-max-concurrent-samples 600 --eval-trials-per-gpu 100 --run-id tb21-docker-cpu
+```
+
+Set `--max-tokens-per-gpu` for actor packs and `--critic-max-tokens-per-gpu`
+for critic packs and the chronological history limit.
+
+To provision B200 nodes through either Python recipe, pass `--launch-modal`
+with `--modal-volume NAME --modal-mount "$TB_ROOT"`. Use `--num-nodes` to select the cluster size.
 Use the existing volume containing the prepared model and both datasets.
 The driver commits background evaluation results between checkpoint writes and at evaluation drain.
 Megatron checkpoint writers and trial archive writers hold shared volume locks through publication.

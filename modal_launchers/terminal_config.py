@@ -34,8 +34,8 @@ class TerminalConfig:
             raise ValueError("Use a run ID containing letters, digits, underscores and dashes")
         if self.mode not in ("full_detach", "actor-summary"):
             raise ValueError("Choose full_detach or actor-summary")
-        if self.nodes != 2 or self.gpus != 8 or self.gpu not in ("B200", "H200"):
-            raise ValueError("This Modal launcher validates the two-node, eight-GPU topology")
+        if self.nodes not in (2, 4, 8) or self.gpus != 8 or self.gpu not in ("B200", "H200"):
+            raise ValueError("Use 2, 4 or 8 nodes with eight B200 or H200 GPUs per node")
         if self.max_keep < 1 or self.memory_gib < 1 or self.save_interval < 1:
             raise ValueError("Resources, checkpoint retention and save interval must be positive")
 

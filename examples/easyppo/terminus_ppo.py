@@ -57,7 +57,7 @@ class ScriptArgs(async_ppo.ScriptArgs):
     weight_decay: float = 0
     seed: int = 42
     sglang_mem_fraction_static: float = 0.92
-    eval_trials_per_gpu: int = 64
+    eval_trials_per_gpu: int = 100
     sglang_server_concurrency: int = 512
     async_max_concurrent_samples: int = 600
 
@@ -76,7 +76,8 @@ class ScriptArgs(async_ppo.ScriptArgs):
             tp = self.tensor_model_parallel_size
             if tp < 1:
                 raise ValueError("Tensor parallel size must be positive")
-            trainer_gpus = max(1, (3 * total // 8) // tp) * tp
+            target = total // 2 if self.critic_context_mode == "full_detach" else 3 * total // 8
+            trainer_gpus = max(1, target // tp) * tp
             # Ray places one worker per slot. Express the trainer world as equal-sized groups.
             widths = range(1, min(trainer_gpus, self.num_gpus_per_node) + 1)
             self.trainer_gpus_per_node = max(width for width in widths if trainer_gpus % width == 0)
@@ -84,6 +85,38 @@ class ScriptArgs(async_ppo.ScriptArgs):
         elif self.trainer_num_nodes is None:
             self.trainer_num_nodes = 1
         super().__post_init__()
+
+
+def _resolve_sandbox_options(parser, opts):
+    if opts.num_nodes < 1:
+        parser.error("--num-nodes must be at least 1")
+    docker = opts.terminal_environment == "docker"
+    if docker and opts.launch_modal:
+        parser.error("--launch-modal requires --terminal-environment modal")
+    if not docker and (opts.docker_runtime is not None or opts.docker_pids_limit is not None
+                       or opts.terminal_memory_mb is not None or opts.terminal_docker_compose):
+        parser.error("--docker-runtime, --docker-pids-limit, --terminal-memory-mb and "
+                     "--terminal-docker-compose require --terminal-environment docker")
+    if opts.docker_runtime is not None and not opts.docker_runtime.strip():
+        parser.error("--docker-runtime must be non-empty")
+    if docker and opts.docker_pids_limit is None:
+        opts.docker_pids_limit = 1024
+    if opts.docker_pids_limit is not None and opts.docker_pids_limit < 0:
+        parser.error("--docker-pids-limit must be nonnegative")
+    for name, default, minimum in (
+        ("eval_trials_per_gpu", 16 if docker else ScriptArgs.eval_trials_per_gpu, 1),
+        ("async_max_concurrent_samples", 64 * opts.num_nodes if docker else ScriptArgs.async_max_concurrent_samples,
+         ScriptArgs.samples_per_prompt),
+        ("terminal_train_workers_per_node", 8 if docker else 32, 1),
+        ("terminal_eval_workers_per_node", 4, 1),
+        ("terminal_worker_max_concurrency", None, 1),
+        ("terminal_memory_mb", None, 1),
+    ):
+        value = getattr(opts, name)
+        if value is None:
+            setattr(opts, name, default)
+        elif value < minimum:
+            parser.error(f"--{name.replace('_', '-')} must be at least {minimum}")
 
 
 def main(default_mode=None):
@@ -110,7 +143,17 @@ def main(default_mode=None):
     parser.add_argument("--trainer-gpus-per-node", type=int)
     parser.add_argument("--tensor-model-parallel-size", type=int, default=ScriptArgs.tensor_model_parallel_size)
     parser.add_argument("--eval-num-gpus", type=int, default=ScriptArgs.eval_num_gpus)
-    parser.add_argument("--async-max-concurrent-samples", type=int, default=ScriptArgs.async_max_concurrent_samples)
+    parser.add_argument("--terminal-environment", choices=("modal", "docker"), default=ScriptArgs.terminal_environment)
+    parser.add_argument("--eval-trials-per-gpu", type=int)
+    parser.add_argument("--async-max-concurrent-samples", type=int)
+    parser.add_argument("--terminal-train-workers-per-node", type=int)
+    parser.add_argument("--terminal-eval-workers-per-node", type=int)
+    parser.add_argument("--terminal-worker-max-concurrency", type=int)
+    parser.add_argument("--terminal-worker-placement", choices=("gpu", "cpu", "all"), default="gpu")
+    parser.add_argument("--docker-runtime")
+    parser.add_argument("--docker-pids-limit", type=int)
+    parser.add_argument("--terminal-memory-mb", type=int)
+    parser.add_argument("--terminal-docker-compose", action="append", default=[])
     parser.add_argument("--use-distributed-post", action=argparse.BooleanOptionalAction, default=True,
                         help="Dispatch rollout HTTP POSTs through Ray actors.")
     parser.add_argument("--ray-hostfile", default=ScriptArgs.ray_hostfile)
@@ -128,6 +171,7 @@ def main(default_mode=None):
     parser.add_argument("--modal-mount", default="/shared/easyppo", help="Mount point for the training volume.")
     parser.add_argument("--modal-sandbox-secret", help="Modal secret holding Harbor sandbox credentials.")
     opts = parser.parse_args()
+    _resolve_sandbox_options(parser, opts)
     if opts.modal_volume and not opts.launch_modal and os.environ.get("EASYPPO_MODAL_VOLUME") != opts.modal_volume:
         parser.error("Use --launch-modal when requesting a Modal volume")
     if opts.launch_modal and opts.prepare_model_only:
@@ -141,8 +185,6 @@ def main(default_mode=None):
         return
     if not all((opts.tasks_dir, opts.output_dir, opts.prompt_data, opts.eval_data)):
         parser.error("training requires --tasks-dir, --output-dir, --prompt-data and --eval-data")
-    if opts.async_max_concurrent_samples < ScriptArgs.samples_per_prompt:
-        parser.error("--async-max-concurrent-samples must fit one complete prompt group")
     args = ScriptArgs(
         num_nodes=opts.num_nodes,
         num_gpus_per_node=opts.num_gpus_per_node,
@@ -150,6 +192,10 @@ def main(default_mode=None):
         trainer_gpus_per_node=opts.trainer_gpus_per_node,
         tensor_model_parallel_size=opts.tensor_model_parallel_size,
         eval_num_gpus=opts.eval_num_gpus,
+        terminal_environment=opts.terminal_environment,
+        terminal_memory_mb=opts.terminal_memory_mb,
+        terminal_docker_compose=opts.terminal_docker_compose,
+        eval_trials_per_gpu=opts.eval_trials_per_gpu,
         async_max_concurrent_samples=opts.async_max_concurrent_samples,
         ray_hostfile=opts.ray_hostfile,
         join_ray_workers=opts.num_nodes > 1,
@@ -187,8 +233,14 @@ def main(default_mode=None):
             # lease on the head, which the platform quiesces before its peers.
             *(("--pin-rollout-manager-to-head",) if os.environ.get("MILES_VOLUME_IO_LOCK") else ()),
             *(("--checkpoint-commit-hook", "modal_launchers.runtime.commit_volume") if opts.modal_volume else ()),
-            "--terminal-train-workers-per-node", "32",
-            "--terminal-eval-workers-per-node", "4",
+            "--terminal-train-workers-per-node", str(opts.terminal_train_workers_per_node),
+            "--terminal-eval-workers-per-node", str(opts.terminal_eval_workers_per_node),
+            *(("--terminal-cpu-only",) if opts.terminal_environment == "docker" else ()),
+            *(("--terminal-docker-runtime", opts.docker_runtime) if opts.docker_runtime else ()),
+            *(("--terminal-docker-pids-limit", str(opts.docker_pids_limit)) if opts.docker_pids_limit else ()),
+            *(("--terminal-worker-max-concurrency", str(opts.terminal_worker_max_concurrency))
+              if opts.terminal_worker_max_concurrency is not None else ()),
+            *(("--terminal-worker-placement", opts.terminal_worker_placement) if opts.terminal_worker_placement != "gpu" else ()),
             "--terminal-archive-trials",
             "--observe-training-entropy",
             "--log-passrate",

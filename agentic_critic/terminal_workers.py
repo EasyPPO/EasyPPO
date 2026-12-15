@@ -71,9 +71,22 @@ class TerminalWorker:
 
 class TerminalWorkers:
     def __init__(self, args, *, count, evaluation):
-        nodes = [node for node in ray.nodes() if node["Alive"] and node["Resources"].get("GPU", 0) > 0]
+        placement = getattr(args, "terminal_worker_placement", "gpu")
+        nodes = []
+        for node in ray.nodes():
+            if not node["Alive"]:
+                continue
+            resources = node["Resources"]
+            gpus = resources.get("GPU", 0)
+            if placement == "gpu" and gpus > 0:
+                nodes.append(node)
+            elif resources.get("CPU", 0) > 0 and (placement == "all" or (placement == "cpu" and gpus == 0)):
+                nodes.append(node)
         if not nodes:
-            raise RuntimeError("Terminus requires Ray nodes advertising GPU resources")
+            raise RuntimeError(f"No alive Ray nodes match --terminal-worker-placement {placement}")
+        max_concurrency = getattr(args, "terminal_worker_max_concurrency", None)
+        if max_concurrency is not None and max_concurrency < 1:
+            raise ValueError("--terminal-worker-max-concurrency must be positive")
         if count < 1:
             raise ValueError("Terminus worker count must be positive")
         counts = (args.terminal_train_workers_per_node, args.terminal_eval_workers_per_node)
@@ -81,7 +94,7 @@ class TerminalWorkers:
             raise ValueError("Terminal worker counts must be nonnegative")
         for node in nodes:
             # Miles reserves one CPU alongside each GPU in its placement group.
-            required = sum(counts) + min(node["Resources"]["GPU"], args.num_gpus_per_node)
+            required = sum(counts) + min(node["Resources"].get("GPU", 0), args.num_gpus_per_node)
             if node["Resources"].get("CPU", 0) < required:
                 raise ValueError(
                     f"Ray node {node['NodeID']} has fewer than {required} CPU slots for terminal workers and GPU bundles"
@@ -101,6 +114,7 @@ class TerminalWorkers:
             TerminalWorker.options(
                 scheduling_strategy=NodeAffinitySchedulingStrategy(node["NodeID"], soft=False),
                 runtime_env={"env_vars": thread_env},
+                **({"max_concurrency": max_concurrency} if max_concurrency is not None else {}),
             ).remote(
                 args, evaluation=evaluation, post_actors=post_actors,
                 archive_writer=self.archive_writers.get(node["NodeID"]),

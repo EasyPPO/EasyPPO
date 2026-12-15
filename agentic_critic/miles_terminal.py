@@ -61,7 +61,7 @@ async def _run_cancellable_trial(*, args, evaluation: bool, state=None, **kwargs
         except SandboxInfrastructureFailure as exc:
             if not exc.retry_start or _collector_aborted(state, evaluation=evaluation):
                 raise
-            logging.getLogger(__name__).warning("Retrying Modal startup once: %s", exc)
+            logging.getLogger(__name__).warning("Retrying %s startup once: %s", kwargs.get("environment", "sandbox"), exc)
         await asyncio.sleep(random.uniform(1, 3))
         if _collector_aborted(state, evaluation=evaluation):
             return None
@@ -126,6 +126,15 @@ def _validate_runtime(args, *, evaluation: bool = False):
         raise ValueError("FCS submission and turn limits must be positive")
     if getattr(args, "terminal_memory_mb", None) is not None and args.terminal_memory_mb <= 0:
         raise ValueError("terminal memory must be positive")
+    pids_limit = getattr(args, "terminal_docker_pids_limit", None)
+    runtime = getattr(args, "terminal_docker_runtime", None)
+    if pids_limit is not None and (pids_limit < 1 or args.terminal_environment != "docker"):
+        raise ValueError("--terminal-docker-pids-limit must be positive and requires Docker")
+    if runtime is not None and (not runtime.strip() or args.terminal_environment != "docker"):
+        raise ValueError("--terminal-docker-runtime must be non-empty and requires Docker")
+    concurrency = getattr(args, "terminal_worker_max_concurrency", None)
+    if concurrency is not None and concurrency < 1:
+        raise ValueError("--terminal-worker-max-concurrency must be positive")
     if args.partial_rollout:
         raise ValueError("Terminal episodes do not support --partial-rollout")
     # These side channels need their own per-segment merge contract. Refuse
@@ -318,6 +327,9 @@ async def _generate(input):
         environment=args.terminal_environment,
         judge_url=getattr(args, "fcs_judge_url", None),
         memory_mb=getattr(args, "terminal_memory_mb", None),
+        cpu_only=getattr(args, "terminal_cpu_only", False),
+        docker_runtime=getattr(args, "terminal_docker_runtime", None),
+        docker_pids_limit=getattr(args, "terminal_docker_pids_limit", None),
         docker_compose=tuple(getattr(args, "terminal_docker_compose", [])),
         tokenizer=input.state.tokenizer,
         decode=decode,
@@ -437,6 +449,8 @@ def _discarded_output(input, result, metadata):
 def _add_arguments(parser):
     parser.add_argument("--terminal-train-workers-per-node", type=int, default=0)
     parser.add_argument("--terminal-eval-workers-per-node", type=int, default=0)
+    parser.add_argument("--terminal-worker-max-concurrency", type=int)
+    parser.add_argument("--terminal-worker-placement", choices=("gpu", "cpu", "all"), default="gpu")
     defaults = TerminalConfig()
     for f in fields(TerminalConfig):
         default = getattr(defaults, f.name)
@@ -460,6 +474,9 @@ def _add_arguments(parser):
     )
     parser.add_argument("--fcs-judge-url", help="Shared judge HTTP(S) base URL for the submit-only protocol")
     parser.add_argument("--terminal-memory-mb", type=int, default=None)
+    parser.add_argument("--terminal-cpu-only", action="store_true")
+    parser.add_argument("--terminal-docker-runtime")
+    parser.add_argument("--terminal-docker-pids-limit", type=int)
     parser.add_argument("--terminal-docker-compose", action="append", default=[])
     parser.add_argument("--terminal-reward-key", default="reward")
     parser.add_argument("--terminal-reward-mode", choices=("native", "test-count"), default="native")

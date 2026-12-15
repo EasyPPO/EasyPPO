@@ -251,6 +251,48 @@ def test_node_environment_binds_private_interface_and_preserves_rdma(monkeypatch
     assert env["EASYPPO_MODAL_NODES"] == "2" and env["MILES_SCRIPT_EXTERNAL_RAY"] == "1"
 
 
+@pytest.mark.parametrize("nodes,mode,expected", [
+    (2, "full_detach", (1, 8, 6, 2)),
+    (2, "actor-summary", (1, 6, 8, 2)),
+    (4, "full_detach", (2, 8, 12, 4)),
+    (4, "actor-summary", (2, 6, 16, 4)),
+    (8, "full_detach", (4, 8, 24, 8)),
+    (8, "actor-summary", (3, 8, 32, 8)),
+])
+def test_terminal_entrypoint_forwards_valid_topology(monkeypatch, nodes, mode, expected):
+    from unittest.mock import Mock
+
+    from examples.easyppo import terminus_ppo
+    from modal_launchers import terminal
+    from modal_launchers.terminal_config import TerminalConfig
+
+    launch = Mock()
+    monkeypatch.setattr(terminal, "_launch", launch)
+    terminal.main(run_id="topology", mode=mode, nodes=nodes)
+    config = TerminalConfig(run_id="topology", mode=mode, nodes=nodes)
+    launch.assert_called_once_with(config, "all")
+    command = config.command()
+    assert command[command.index("--num-nodes") + 1] == str(nodes)
+    monkeypatch.setattr("sys.argv", ["recipe", *command[3:]])
+    execute = Mock()
+    monkeypatch.setattr(terminus_ppo.async_ppo, "_execute", execute)
+    terminus_ppo.main()
+    args, = execute.call_args.args
+    terminus_ppo.async_ppo._validate(args)
+    fields = ("trainer_num_nodes", "trainer_gpus_per_node", "rollout_num_gpus", "eval_num_gpus")
+    recipe = config.manifest()["recipe"]
+    assert tuple(recipe[k] for k in fields) == expected
+    assert tuple(getattr(args, k) for k in fields) == expected
+
+
+@pytest.mark.parametrize("nodes,gpus", [(0, 8), (1, 8), (5, 8), (4, 4)])
+def test_terminal_config_rejects_invalid_topology(nodes, gpus):
+    from modal_launchers.terminal_config import TerminalConfig
+
+    with pytest.raises(ValueError, match="per node"):
+        TerminalConfig(run_id="topology", nodes=nodes, gpus=gpus)
+
+
 def test_terminal_volume_access_is_scoped_to_checkpoints_and_pins_coordinator(monkeypatch):
     import socket
     import sys
@@ -334,6 +376,11 @@ def test_terminus_allocates_and_runs_same_recipe_on_64_cpu_nodes(monkeypatch, mo
     terminus_ppo.main(mode)
     args, kw = recorded[0]
     assert args.critic_context_mode == mode and args.run_id == "resume-me"
+    from modal_launchers.terminal_config import TerminalConfig
+    manifest = TerminalConfig(run_id=args.run_id, mode=mode).manifest()["recipe"]
+    for key in ("trainer_num_nodes", "trainer_gpus_per_node", "rollout_num_gpus", "eval_num_gpus"):
+        assert manifest[key] == getattr(args, key)
+    assert manifest["trainer_gpus_per_node"] == (8 if mode == "full_detach" else 6)
     assert {"--async-save", "--use-persistent-ckpt-worker"} <= set(kw["extra_args"])
     assert kw["extra_args"][kw["extra_args"].index("--checkpoint-commit-hook") + 1] == "modal_launchers.runtime.commit_volume"
 
@@ -372,6 +419,39 @@ def test_terminal_workers_pin_and_reserve_each_node_before_dispatch(monkeypatch)
     with pytest.raises(ValueError, match="b" * 56):
         terminal_workers.TerminalWorkers(args, count=32, evaluation=False)
     assert len(requests) == 72
+
+
+@pytest.mark.parametrize("placement,expected", [("gpu", "a"), ("cpu", "bc"), ("all", "abc")])
+def test_terminal_worker_placement_and_concurrency(monkeypatch, placement, expected):
+    from agentic_critic import terminal_workers
+
+    nodes = [
+        {"NodeID": key * 56, "Alive": alive, "Resources": resources}
+        for key, alive, resources in [
+            ("a", True, {"CPU": 11, "GPU": 16}), ("b", True, {"CPU": 3}),
+            ("c", True, {"CPU": 3, "GPU": 0}), ("d", False, {"CPU": 64, "GPU": 8}),
+            ("e", True, {"CPU": 0}),
+        ]
+    ]
+    options = []
+    def record(**kwargs):
+        options.append(kwargs)
+        return SimpleNamespace(remote=lambda *a, **kw: object())
+
+    monkeypatch.setattr(terminal_workers.ray, "nodes", lambda: nodes)
+    monkeypatch.setattr(terminal_workers, "distributed_post_actors", lambda: [])
+    monkeypatch.setattr(terminal_workers.TerminalWorker, "options", record)
+    args = SimpleNamespace(terminal_train_workers_per_node=2, terminal_eval_workers_per_node=1, num_gpus_per_node=8,
+                           terminal_worker_max_concurrency=10, terminal_worker_placement=placement)
+    terminal_workers.TerminalWorkers(args, count=1, evaluation=True)
+    assert [opt["scheduling_strategy"].node_id for opt in options] == [key * 56 for key in expected]
+    assert all(opt["max_concurrency"] == 10 for opt in options)
+    args.terminal_worker_max_concurrency = 0
+    with pytest.raises(ValueError, match="max-concurrency"):
+        terminal_workers.TerminalWorkers(args, count=1, evaluation=True)
+    nodes.clear()
+    with pytest.raises(RuntimeError, match=f"placement {placement}"):
+        terminal_workers.TerminalWorkers(args, count=1, evaluation=True)
 
 
 @pytest.mark.parametrize("action,expected", [
@@ -431,11 +511,12 @@ def test_failed_terminal_preflight_never_submits_training(monkeypatch):
         terminal._launch(TerminalConfig(run_id="test"), "train")
 
 
-def test_terminal_storage_uses_v2_and_default_gpu_preemption(monkeypatch):
+@pytest.mark.parametrize("nodes", [2, 4])
+def test_terminal_storage_uses_v2_and_default_gpu_preemption(monkeypatch, nodes):
     from modal_launchers import terminal
     from modal_launchers.terminal_config import TerminalConfig
 
-    volumes, functions = [], []
+    volumes, functions, clusters = [], [], []
 
     class App:
         def __init__(self, name):
@@ -451,16 +532,21 @@ def test_terminal_storage_uses_v2_and_default_gpu_preemption(monkeypatch):
         volumes.append((name, options))
         return name
 
+    def clustered(**options):
+        clusters.append(options)
+        return lambda fn: fn
+
     image = SimpleNamespace()
     image.pip_install = lambda *args: image
     image.env = lambda *args: image
     monkeypatch.setattr(terminal.modal, "App", App)
     monkeypatch.setattr(terminal.modal.Volume, "from_name", volume)
-    monkeypatch.setattr(terminal.modal, "clustered", lambda **kwargs: lambda fn: fn)
+    monkeypatch.setattr(terminal.modal, "clustered", clustered)
     monkeypatch.setattr(terminal, "_training_image", lambda *args: image)
     monkeypatch.setattr(terminal, "_secrets", lambda *args: [])
-    config = TerminalConfig(run_id="fresh")
+    config = TerminalConfig(run_id="fresh", nodes=nodes)
     terminal._build(config)
+    assert clusters == [{"size": nodes, "rdma": True}]
     assert volumes == [
         (config.assets_volume, {"create_if_missing": True, "version": 2}),
         (config.volume, {"create_if_missing": True, "version": 2}),
@@ -469,7 +555,7 @@ def test_terminal_storage_uses_v2_and_default_gpu_preemption(monkeypatch):
     for name, options in functions:
         assert not options.get("nonpreemptible", False)
         if name == "training":
-            assert options["gpu"] == "B200:8" and options["max_containers"] == 2
+            assert options["gpu"] == "B200:8" and options["max_containers"] == nodes
             assert options["retries"] == 0
     command = config.command()
     assert "--async-save" in command

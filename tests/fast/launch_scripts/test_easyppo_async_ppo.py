@@ -337,8 +337,19 @@ def test_nondivisible_episode_batches_still_fail(launcher, overrides, message):
         _recipe._validate(launcher.ScriptArgs(**overrides))
 
 
-@pytest.mark.parametrize(("mode", "arch", "flash"), [("full_detach", "blackwell", "triton"), ("actor-summary", "hopper", "fa3")])
-@pytest.mark.parametrize(("nodes", "train_nodes", "trainer_gpus", "rollout", "eval_gpus"), [(1, 1, 2, 5, 1), (2, 1, 6, 8, 2), (4, 2, 6, 16, 4), (8, 3, 8, 32, 8)])
+@pytest.mark.parametrize(
+    "mode,arch,flash,nodes,train_nodes,trainer_gpus,rollout,eval_gpus",
+    [
+        ("full_detach", "blackwell", "triton", 1, 1, 4, 3, 1),
+        ("full_detach", "blackwell", "triton", 2, 1, 8, 6, 2),
+        ("full_detach", "blackwell", "triton", 4, 2, 8, 12, 4),
+        ("full_detach", "blackwell", "triton", 8, 4, 8, 24, 8),
+        ("actor-summary", "hopper", "fa3", 1, 1, 2, 5, 1),
+        ("actor-summary", "hopper", "fa3", 2, 1, 6, 8, 2),
+        ("actor-summary", "hopper", "fa3", 4, 2, 6, 16, 4),
+        ("actor-summary", "hopper", "fa3", 8, 3, 8, 32, 8),
+    ],
+)
 def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_nodes, trainer_gpus, rollout, eval_gpus):
     from examples.easyppo import terminus_ppo
 
@@ -362,6 +373,8 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
         assert args[args.index(f"--rollout-{parameter}") + 1] == default
         assert f"--eval-{parameter}" not in args
     assert args.count("--use-distributed-post") == 1
+    assert {"--terminal-cpu-only", "--terminal-docker-pids-limit", "--terminal-worker-placement",
+            "--terminal-docker-runtime", "--terminal-worker-max-concurrency"}.isdisjoint(args)
     assert args[args.index("--max-keep") + 1] == "2"
     assert args[args.index("--checkpoint-commit-hook") + 1] == "modal_launchers.runtime.commit_volume"
     assert args[args.index("--terminal-trials-dir") + 1] == str(tmp_path / "live-trials")
@@ -374,7 +387,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
                 "--async-max-concurrent-samples": 600, "--async-data-buffer-capacity-factor": 6, "--max-weight-staleness": 5,
                 "--async-min-group-draws": 6, "--async-data-buffer-selection": "submit_fifo", "--tensor-model-parallel-size": 2, "--lr-warmup-iters": 0,
                 "--terminal-train-workers-per-node": 32, "--terminal-eval-workers-per-node": 4,
-                "--eval-max-concurrent-trials-per-gpu": 64, "--eval-sglang-max-running-requests": 64,
+                "--eval-max-concurrent-trials-per-gpu": 100, "--eval-sglang-max-running-requests": 100,
                 "--sglang-max-running-requests": 512,
                 "--actor-num-nodes": train_nodes, "--critic-num-nodes": train_nodes,
                 "--actor-num-gpus-per-node": trainer_gpus, "--critic-num-gpus-per-node": trainer_gpus,
@@ -425,6 +438,67 @@ def test_terminus_score_centering(monkeypatch, tmp_path, mode, enabled):
         assert args[args.index(flag) + 1] == value
 
 
+@pytest.mark.parametrize("num_nodes,override", [(1, False), (2, False), (4, False), (8, False), (2, True)])
+def test_terminus_docker_launch(monkeypatch, num_nodes, override):
+    from examples.easyppo import terminus_ppo
+
+    backend = _recording_backend(monkeypatch, _recipe)
+    flags = ["--terminal-worker-placement", "cpu", "--terminal-worker-max-concurrency", "7",
+             "--terminal-train-workers-per-node", "10", "--terminal-eval-workers-per-node", "3",
+             "--terminal-memory-mb", "2048", "--terminal-docker-compose", "a b.yml",
+             "--terminal-docker-compose", "c.yml", "--async-max-concurrent-samples", "256",
+             "--eval-trials-per-gpu", "32", "--docker-runtime", "runsc", "--docker-pids-limit", "0"]
+    monkeypatch.setattr(sys, "argv", [
+        "run", "--tasks-dir", "tasks", "--model-dir", "models", "--output-dir", "runs", "--prompt-data", "train",
+        "--eval-data", "eval", "--terminal-environment", "docker", "--num-nodes", str(num_nodes),
+        *(flags if override else []),
+    ])
+    terminus_ppo.main("full_detach")
+    argv = shlex.split(backend.training[0]["train_args"])
+    def value(flag):
+        assert argv.count(flag) == 1
+        return argv[argv.index(flag) + 1]
+
+    assert "--terminal-cpu-only" in argv and value("--terminal-environment") == "docker"
+    assert value("--eval-max-concurrent-trials-per-gpu") == value("--eval-sglang-max-running-requests") == ("32" if override else "16")
+    assert int(value("--async-max-concurrent-samples")) == (256 if override else 64 * num_nodes)
+    assert value("--terminal-train-workers-per-node") == ("10" if override else "8")
+    assert value("--terminal-eval-workers-per-node") == ("3" if override else "4")
+    if override:
+        assert value("--terminal-docker-runtime") == "runsc" and "--terminal-docker-pids-limit" not in argv
+        assert value("--terminal-worker-placement") == "cpu" and value("--terminal-worker-max-concurrency") == "7"
+        assert value("--terminal-memory-mb") == "2048"
+        assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "--terminal-docker-compose"] == ["a b.yml", "c.yml"]
+    else:
+        assert value("--terminal-docker-pids-limit") == "1024" and "--terminal-docker-runtime" not in argv
+
+
+@pytest.mark.parametrize("environment,flag,values", [
+    ("docker", "--launch-modal", []),
+    ("docker", "--num-nodes", ["0"]),
+    ("modal", "--docker-runtime", ["runsc"]),
+    ("modal", "--docker-pids-limit", ["0"]),
+    ("modal", "--terminal-memory-mb", ["1024"]),
+    ("modal", "--terminal-docker-compose", ["x.yaml"]),
+    ("docker", "--docker-runtime", [" "]),
+    ("docker", "--docker-pids-limit", ["-1"]),
+    ("docker", "--terminal-memory-mb", ["0"]),
+    ("modal", "--eval-trials-per-gpu", ["0"]),
+    ("docker", "--async-max-concurrent-samples", ["11"]),
+    ("docker", "--terminal-train-workers-per-node", ["0"]),
+    ("modal", "--terminal-eval-workers-per-node", ["0"]),
+    ("docker", "--terminal-worker-max-concurrency", ["0"]),
+])
+def test_terminus_rejects_invalid_sandbox_flags(monkeypatch, capsys, environment, flag, values):
+    from examples.easyppo import terminus_ppo
+
+    monkeypatch.setattr(sys, "argv", ["run", "--model-dir", "models", "--terminal-environment", environment, flag, *values])
+    with pytest.raises(SystemExit) as exc:
+        terminus_ppo.main("actor-summary")
+    assert exc.value.code == 2
+    assert flag in capsys.readouterr().err.split("error:")[-1]
+
+
 def test_terminus_std_floor_uses_configured_group_size():
     from examples.easyppo.terminus_ppo import ScriptArgs
 
@@ -432,12 +506,18 @@ def test_terminus_std_floor_uses_configured_group_size():
     assert ScriptArgs(critic_return_std_floor=0.2).critic_return_std_floor == 0.2
 
 
-def test_terminus_explicit_gpu_reservations():
+@pytest.mark.parametrize("overrides,expected", [
+    ({"trainer_num_nodes": 1, "trainer_gpus_per_node": 4, "eval_num_gpus": 1}, (1, 4, 11, 1)),
+    ({"trainer_num_nodes": 1}, (1, 8, 6, 2)),
+    ({"trainer_gpus_per_node": 4}, (1, 4, 10, 2)),
+    ({"eval_num_gpus": 0}, (1, 6, 10, 0)),
+])
+def test_terminus_explicit_gpu_reservations(overrides, expected):
     from examples.easyppo.terminus_ppo import ScriptArgs
 
-    args = ScriptArgs(num_nodes=2, trainer_num_nodes=1, trainer_gpus_per_node=4, eval_num_gpus=1)
+    args = ScriptArgs(num_nodes=2, critic_context_mode="actor-summary", **overrides)
     _recipe._validate(args)
-    assert args.rollout_num_gpus == 11
+    assert (args.trainer_num_nodes, args.trainer_gpus_per_node, args.rollout_num_gpus, args.eval_num_gpus) == expected
 
 
 def test_terminus_flops_balance_places_whole_episodes():

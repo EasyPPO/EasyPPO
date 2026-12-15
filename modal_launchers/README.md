@@ -3,9 +3,9 @@
 ## Asynchronous Terminal Bench
 
 The current experiment is specified in [Claude.md, Terminal Bench](../Claude.md#terminal-bench).
-The local entrypoint calls that recipe directly and submits a detached two-node
-GPU workload. There is no long-lived CPU supervisor. Each run has a separate
-Harbor sandbox app.
+The local entrypoint calls that recipe directly and submits a detached GPU
+workload without a long-lived CPU supervisor. Set the cluster size with
+`--nodes` (default 2). Each run has a separate Harbor sandbox app.
 
 ```bash
 uv run --no-sync modal run --env YOUR_MODAL_ENV -d -m modal_launchers.terminal \

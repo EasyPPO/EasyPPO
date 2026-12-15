@@ -1,5 +1,7 @@
 """A 120k generated-token episode survives compaction and training conversion."""
 
+from types import SimpleNamespace
+
 import pytest
 from agentic_critic.terminal_env import Completion, TerminalAgent, TerminalConfig
 from tests.agentic_critic.test_terminal_env import Tokenizer, completion
@@ -536,9 +538,6 @@ async def test_tb21_timeout_resolved_by_harbor(monkeypatch, tmp_path, task_timeo
         with (task / "task.toml").open("a") as f:
             f.write(f"[agent]\ntimeout_sec = {task_timeout}\n")
 
-    class ConfigChecked(Exception):
-        pass
-
     async def inspect(trial):
         from harbor.verifier.factory import VerifierFactory
         from harbor.verifier.verifier import Verifier
@@ -549,13 +548,13 @@ async def test_tb21_timeout_resolved_by_harbor(monkeypatch, tmp_path, task_timeo
         assert type(verifier) is Verifier
         assert trial.config.agent.override_timeout_sec == expected
         assert trial.agent_timeout_sec == expected
-        raise ConfigChecked
+        return SimpleNamespace(exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 1.0}))
 
     monkeypatch.setattr(Trial, "run", inspect)
-    with pytest.raises(ConfigChecked):
-        await run_trial(task_path=task, trials_dir=tmp_path / "trials", environment="docker",
-                        task_metadata={"dataset": "terminal-bench-2.1"}, tokenizer=Tokenizer(),
-                        decode=None, config=TerminalConfig(), agent_protocol="terminus-2", evaluation=True)
+    _, rewards, _ = await run_trial(task_path=task, trials_dir=tmp_path / "trials", environment="docker",
+                                    task_metadata={"dataset": "terminal-bench-2.1"}, tokenizer=Tokenizer(),
+                                    decode=None, config=TerminalConfig(), agent_protocol="terminus-2", evaluation=True)
+    assert rewards == {"reward": 1.0}
 
 
 @pytest.mark.parametrize("task_timeout,expected", [(3600, 2400), (1200, 1200), (None, None)])
@@ -569,16 +568,13 @@ async def test_terminus_train_timeout_capped_at_2400(monkeypatch, tmp_path, task
         with (task / "task.toml").open("a") as f:
             f.write(f"[agent]\ntimeout_sec = {task_timeout}\n")
 
-    class ConfigChecked(Exception):
-        pass
-
     async def inspect(trial):
         assert trial.config.agent.override_timeout_sec == expected
         assert trial.agent_timeout_sec == expected
-        raise ConfigChecked
+        return SimpleNamespace(exception_info=None, verifier_result=None)
 
     monkeypatch.setattr(Trial, "run", inspect)
-    with pytest.raises(ConfigChecked):
-        await run_trial(task_path=task, trials_dir=tmp_path / "trials", environment="docker",
-                        task_metadata={}, tokenizer=Tokenizer(), decode=None, config=TerminalConfig(),
-                        agent_protocol="terminus-2", evaluation=False, max_agent_timeout_sec=2400)
+    _, rewards, _ = await run_trial(task_path=task, trials_dir=tmp_path / "trials", environment="docker",
+                                    task_metadata={}, tokenizer=Tokenizer(), decode=None, config=TerminalConfig(),
+                                    agent_protocol="terminus-2", evaluation=False, max_agent_timeout_sec=2400)
+    assert rewards == {}

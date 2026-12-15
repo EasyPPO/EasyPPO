@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 pytest.importorskip("minisweagent")
 pytest.importorskip("harbor")
@@ -186,18 +187,25 @@ async def test_external_cancellation_wins_over_collector_abort(monkeypatch, tmp_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("evaluation", [False, True])
 @pytest.mark.parametrize("failure_type", ["ImageBuildError", "EnvironmentStartTimeoutError", "AgentSetupTimeoutError", "RuntimeError"])
-async def test_modal_failure_at_startup(monkeypatch, tmp_path, evaluation, failure_type):
+@pytest.mark.parametrize("environment", ["modal", "docker"])
+async def test_sandbox_failure_at_startup(monkeypatch, tmp_path, evaluation, failure_type, environment):
     inp = _input(tmp_path, evaluation=evaluation)
-    inp.args.terminal_environment = "modal"
+    inp.args.terminal_environment = environment
+    if environment == "docker":
+        inp.args.terminal_cpu_only = True
+        inp.args.terminal_docker_runtime = "runsc"
+        inp.args.terminal_docker_pids_limit = 512
     in_setup = failure_type in ("RuntimeError", "AgentSetupTimeoutError")
-    message = "Failed to start tmux session" if failure_type == "RuntimeError" else f"Modal startup failed with {failure_type}"
+    message = "Failed to start tmux session" if failure_type == "RuntimeError" else "startup failed"
     trial_dir = tmp_path / "trial"
 
     attempts = []
+    overlays = []
     monkeypatch.setattr(miles_terminal.random, "uniform", lambda *_: 0)
 
     async def create(config):
-        attempts.append(config.trial_name)
+        attempts.append(config.environment)
+        overlays.extend(path.read_text() for path in config.environment.extra_docker_compose)
         async def run():
             return SimpleNamespace(
                 environment_setup=object(), agent_setup=object() if in_setup else None, agent_execution=None,
@@ -218,6 +226,11 @@ async def test_modal_failure_at_startup(monkeypatch, tmp_path, evaluation, failu
     assert sample.metadata["terminal_abort_failure_type"] == failure_type
     assert str(trial_dir) in sample.metadata["terminal_abort_reason"]
     assert len(attempts) == (2 if failure_type == "EnvironmentStartTimeoutError" else 1)
+    if environment == "docker":
+        assert all(attempt.override_gpus == 0 for attempt in attempts)
+        assert len(overlays) == len(attempts)
+        assert all(yaml.safe_load(content) == {"services": {"main": {"runtime": "runsc", "pids_limit": 512}}}
+                   for content in overlays)
     assert not apply_aborted_filter(inp.args, [inp.sample, sample]).keep
 
 
@@ -287,12 +300,13 @@ async def test_task_environment_failure_isolated_after_start(monkeypatch, tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["create", "run", "model"])
-async def test_new_modal_error_boundary(monkeypatch, tmp_path, phase):
+@pytest.mark.parametrize("environment", ["modal", "docker"])
+async def test_sandbox_error_boundary(monkeypatch, tmp_path, phase, environment):
     class PreviouslyUnseenError(Exception):
         pass
 
     inp = _input(tmp_path)
-    inp.args.terminal_environment = "modal"
+    inp.args.terminal_environment = environment
 
     async def fail(*args, **kwargs):
         raise PreviouslyUnseenError("new error")
