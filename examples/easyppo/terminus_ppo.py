@@ -36,6 +36,7 @@ class ScriptArgs(async_ppo.ScriptArgs):
     critic_return_std_floor: float | None = None
     num_rollout: int = 150
     eval_interval: int = 10
+    eval_samples_per_prompt: int = 3
     eval_temperature: float | None = None
     eval_top_p: float | None = None
     eval_top_k: int | None = None

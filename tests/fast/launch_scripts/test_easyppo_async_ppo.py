@@ -408,7 +408,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
                         "--terminal-compact-threshold": "24576", "--terminal-max-total-tokens": "102400",
                         "--terminal-max-steps": "250",
                         "--terminal-max-context-tokens": "32768", "--rollout-max-context-len": "32768",
-                        "--terminal-compaction": "summary", "--terminal-summary-tokens": "6144", "--n-samples-per-eval-prompt": "5",
+                        "--terminal-compaction": "summary", "--terminal-summary-tokens": "6144", "--n-samples-per-eval-prompt": "3",
                         "--terminal-max-new-tokens": "8192", "--eval-max-response-len": "8192",
                         "--rollout-max-response-len": "8192"}.items():
         assert args[args.index(flag) + 1] == value
