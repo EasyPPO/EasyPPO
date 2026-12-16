@@ -64,7 +64,8 @@ class RayWorkerManager:
     def launch(
         args, specs: list[BaseWorkerSpec], pgs: dict[str, PlacementGroupInfo], *, comm_backend: WorkerCommBackend
     ):
-        obj = ray.remote(RayWorkerManager).options(name=_ACTOR_NAME).remote()
+        options = compute_ray_pin_head_options() if getattr(args, "pin_rollout_manager_to_head", False) else {}
+        obj = ray.remote(RayWorkerManager).options(name=_ACTOR_NAME, **options).remote()
         ray.get(obj.init.remote(args, specs, pgs, comm_backend=comm_backend))
         return obj
 

@@ -1090,8 +1090,8 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 default=False,
                 help=(
-                    "Pin the RolloutExecutor, the co-located router process, and the session servers to the "
-                    "Ray head node. "
+                    "Pin the Ray worker manager, trainer and inference controllers, rollout executor, "
+                    "routers, registration reporters and session servers to the Ray head node. "
                     "Useful in K8s where the head pod has a stable Service address so that "
                     "external agent environments can reliably reach the router."
                 ),

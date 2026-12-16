@@ -130,8 +130,20 @@ class TestLaunchEntryPoint:
         handle = RayWorkerManager.launch(worker_manager_args(), [], {}, comm_backend=WorkerCommBackend.RAY)
 
         assert handle.options["name"] == "ray_worker_manager"
+        assert "scheduling_strategy" not in handle.options
         assert handle.actor_class is RayWorkerManager
         assert [call.method for call in fake_ray_cluster.calls] == ["init"]
+
+    async def test_launch_pins_the_manager_to_the_head_when_requested(
+        self, fake_ray_cluster: FakeRayCluster, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(ray_worker_manager, "compute_ray_pin_head_options", lambda: {"scheduling_strategy": "head"})
+        args = worker_manager_args(pin_rollout_manager_to_head=True)
+
+        handle = RayWorkerManager.launch(args, [], {}, comm_backend=WorkerCommBackend.RAY)
+
+        assert handle.options["scheduling_strategy"] == "head"
+        assert handle.options["name"] == "ray_worker_manager"
 
     async def test_launch_waits_for_init_to_finish(self, fake_ray_cluster: FakeRayCluster):
         """Returning before init completes would expose a manager whose workers have no addresses yet."""

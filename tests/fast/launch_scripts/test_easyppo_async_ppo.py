@@ -439,9 +439,11 @@ def test_terminus_score_centering(monkeypatch, tmp_path, mode, enabled):
 
 
 @pytest.mark.parametrize("num_nodes,override", [(1, False), (2, False), (4, False), (8, False), (2, True)])
-def test_terminus_docker_launch(monkeypatch, num_nodes, override):
+@pytest.mark.parametrize("volume_lock", ["", "/shared/volume.lock"])
+def test_terminus_docker_launch(monkeypatch, num_nodes, override, volume_lock):
     from examples.easyppo import terminus_ppo
 
+    monkeypatch.setenv("MILES_VOLUME_IO_LOCK", volume_lock)
     backend = _recording_backend(monkeypatch, _recipe)
     flags = ["--terminal-worker-placement", "cpu", "--terminal-worker-max-concurrency", "7",
              "--terminal-train-workers-per-node", "10", "--terminal-eval-workers-per-node", "3",
@@ -460,6 +462,7 @@ def test_terminus_docker_launch(monkeypatch, num_nodes, override):
         return argv[argv.index(flag) + 1]
 
     assert "--terminal-cpu-only" in argv and value("--terminal-environment") == "docker"
+    assert argv.count("--pin-rollout-manager-to-head") == int(bool(volume_lock) or override)
     assert value("--eval-max-concurrent-trials-per-gpu") == value("--eval-sglang-max-running-requests") == ("32" if override else "16")
     assert int(value("--async-max-concurrent-samples")) == (256 if override else 64 * num_nodes)
     assert value("--terminal-train-workers-per-node") == ("10" if override else "8")

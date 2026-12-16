@@ -230,9 +230,9 @@ def main(default_mode=None):
         script_path=__file__,
         extra_args=(
             "--fully-async",
-            # Reloadable storage requires cross-node readers to acquire their
-            # lease on the head, which the platform quiesces before its peers.
-            *(("--pin-rollout-manager-to-head",) if os.environ.get("MILES_VOLUME_IO_LOCK") else ()),
+            # Keep control actors on the head for volume leases and dedicated CPU sandbox nodes.
+            *(("--pin-rollout-manager-to-head",)
+              if os.environ.get("MILES_VOLUME_IO_LOCK") or opts.terminal_worker_placement == "cpu" else ()),
             *(("--checkpoint-commit-hook", "modal_launchers.runtime.commit_volume") if opts.modal_volume else ()),
             "--terminal-train-workers-per-node", str(opts.terminal_train_workers_per_node),
             "--terminal-eval-workers-per-node", str(opts.terminal_eval_workers_per_node),

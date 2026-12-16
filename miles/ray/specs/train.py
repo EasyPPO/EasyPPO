@@ -131,6 +131,7 @@ def _compute_spec_trainer_controller(
             num_workers_per_cell=1,
             num_gpus_per_worker=0,
             num_cpus_per_worker=1,
+            pin_to_head=bool(getattr(args, "pin_rollout_manager_to_head", False)),
         ),
         worker_class=TRAINER_CONTROLLER_WORKER_CLASS,
         ctor_kwargs=lambda ctx: dict(

@@ -623,6 +623,12 @@ class TestSpecTrainerController:
         assert spec.scheduling.num_gpus_per_worker == 0
         assert spec.scheduling.num_gpu_slots_per_worker == 0
 
+    @pytest.mark.parametrize("pin", [False, True])
+    def test_actor_and_critic_controllers_follow_head_pinning(self, pin):
+        specs = specs_trainer_controller(_make_args(use_critic=True, pin_rollout_manager_to_head=pin))
+
+        assert [spec.scheduling.pin_to_head for spec in specs] == [pin, pin]
+
     def test_the_worker_class_is_the_controller_itself(self):
         """The spec names the class a pod or actor constructs, so it must be the real implementation."""
         spec = specs_trainer_controller(_make_args())[0]
