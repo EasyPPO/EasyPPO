@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,10 +12,13 @@ import yaml
 
 pytest.importorskip("harbor")
 
+from harbor.environments.base import ExecResult
+from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.definition import should_use_prebuilt_docker_image
 from harbor.trial.trial import Trial
 
 from agentic_critic import miles_terminal
+from agentic_critic.harbor_docker import DockerTransportError, TerminalDockerEnvironment
 from agentic_critic.harbor_terminal import SandboxInfrastructureFailure, _docker_trial_failure, run_trial
 from agentic_critic.terminal_env import TerminalConfig, TerminalTrace
 from scripts.make_miles_frontiersmith_data import SUBMISSION_IMAGE, _install_verifier
@@ -87,7 +91,8 @@ async def test_harbor_trial_runs_once_and_forwards_docker_configuration(monkeypa
     assert len(attempts) == len(bindings) == 1
     assert attempts[0].environment.override_memory_mb == 16384
     assert attempts[0].environment.override_gpus is None
-    assert attempts[0].environment.import_path is None
+    assert attempts[0].environment.type is None
+    assert attempts[0].environment.import_path == "agentic_critic.harbor_docker:TerminalDockerEnvironment"
     assert attempts[0].environment.extra_docker_compose == [tmp_path / "host.yaml"]
 
 
@@ -107,7 +112,7 @@ async def test_harbor_trial_cancellation_is_not_retried(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("runtime,limit", [("runsc", None), (None, 1024), ("runsc", 256)])
-@pytest.mark.parametrize("outcome", ["success", "create_failure", "run_cancel", "missing_reward", "empty_verifier"])
+@pytest.mark.parametrize("outcome", ["success", "create_failure", "run_cancel", "missing_reward", "empty_verifier", "empty_rewards"])
 async def test_docker_overlay_lifetime(monkeypatch, tmp_path, runtime, limit, outcome):
     overlays = []
     user_compose = tmp_path / "user.yml"
@@ -132,7 +137,8 @@ async def test_docker_overlay_lifetime(monkeypatch, tmp_path, runtime, limit, ou
             assert overlay.exists()
             if outcome == "run_cancel":
                 raise asyncio.CancelledError
-            verifier = SimpleNamespace(rewards=None if outcome == "missing_reward" else {"reward": 1})
+            rewards = {"missing_reward": None, "empty_rewards": {}}.get(outcome, {"reward": 1})
+            verifier = SimpleNamespace(rewards=rewards)
             return SimpleNamespace(exception_info=None, verifier_result=None if outcome == "empty_verifier" else verifier)
 
         return SimpleNamespace(agent=SimpleNamespace(bind=lambda **kw: None, trace=TerminalTrace()),
@@ -165,8 +171,9 @@ async def test_docker_overlay_lifetime(monkeypatch, tmp_path, runtime, limit, ou
     ("RuntimeError", "dial unix /var/run/docker.sock: connection refused", "", True),
     ("RuntimeError", "pull failed: i/o timeout", "", True),
     ("RuntimeError", "invalid compose file", "", False),
+    ("RuntimeError", "build failed\nModuleNotFoundError: task", "RuntimeError: build failed\nModuleNotFoundError: task", False),
     ("RuntimeError", "invalid timeout value in compose file", "", False),
-    ("RuntimeError", "permission denied while connecting to /var/run/docker.sock", "", None),
+    ("RuntimeError", "permission denied while connecting to /var/run/docker.sock", "", False),
     ("RewardFileNotFoundError", "", "", False),
     ("RuntimeError", "timed out", "harbor.errors.MissingExtraError: unavailable", None),
     *((kind, "", "", None) for kind in ("AuthError", "PermissionDeniedError", "MissingExtraError", "ModuleNotFoundError",
@@ -217,3 +224,110 @@ def test_plugin_rejects_invalid_sandbox_options(environment, flag, value):
     args = parser.parse_args(["--terminal-environment", environment, flag, value])
     with pytest.raises(ValueError, match=flag):
         miles_terminal._validate_runtime(args)
+
+
+@pytest.mark.parametrize("status", [0, 1, 124])
+async def test_docker_guest_exit_is_not_a_transport_failure(monkeypatch, status):
+    env = object.__new__(TerminalDockerEnvironment)
+    env._is_windows_container = False
+
+    async def execute(self, command, **kwargs):
+        assert kwargs["user"] == "root" and kwargs["timeout_sec"] == 60
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
+        return await self._collect_buffered_output(proc, timeout_sec=5)
+
+    monkeypatch.setattr(DockerEnvironment, "exec", execute)
+    result = await env.exec(f"printf 'no such container' >&2; exit {status}", user="root", timeout_sec=60)
+    assert result.return_code == status and result.stdout == "no such container"
+    assert result.stderr is None
+
+
+async def test_docker_exec_does_not_grade_or_replay_a_failed_launch(monkeypatch):
+    env = object.__new__(TerminalDockerEnvironment)
+    env._is_windows_container = False
+    execute = AsyncMock(return_value=ExecResult(return_code=1, stdout="service main is not running"))
+    monkeypatch.setattr(DockerEnvironment, "exec", execute)
+    with pytest.raises(DockerTransportError, match="not running"):
+        await env.exec("test -f /app/answer", user="root", timeout_sec=60)
+    execute.assert_awaited_once()
+
+
+async def test_docker_cancellation_reaps_buffered_cli():
+    proc = await asyncio.create_subprocess_exec("sleep", "15", stdout=asyncio.subprocess.PIPE)
+    task = asyncio.create_task(TerminalDockerEnvironment._collect_buffered_output(proc, timeout_sec=None))
+    try:
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert proc.returncode is not None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def test_docker_cleanup_has_bounded_retry_and_never_replays_exec(monkeypatch):
+    env = object.__new__(TerminalDockerEnvironment)
+    invoke = AsyncMock(side_effect=[TimeoutError(), "ok", RuntimeError("lost receipt")])
+    monkeypatch.setattr(DockerEnvironment, "_run_docker_compose_command", invoke)
+    down = ["down", "--volumes", "--remove-orphans"]
+    assert await env._run_docker_compose_command(down) == "ok"
+    assert invoke.await_count == 2
+    for call in invoke.await_args_list:
+        assert call.args == (down,) and call.kwargs["timeout_sec"] == 30
+    with pytest.raises(RuntimeError, match="lost receipt"):
+        await env._run_docker_compose_command(["exec", "main", "bash"])
+    assert invoke.await_count == 3
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_docker_teardown_drains_before_removing_overlay(monkeypatch, tmp_path, cancel):
+    started, release = asyncio.Event(), asyncio.Event()
+    overlays = []
+
+    async def stop(self, delete):
+        started.set()
+        await release.wait()
+        raise OSError("failed to remove temporary mount")
+
+    async def create(config):
+        overlays.extend(config.environment.extra_docker_compose)
+        trial = SimpleNamespace(
+            agent_environment=object.__new__(TerminalDockerEnvironment),
+            agent=SimpleNamespace(bind=lambda **kw: None, trace=TerminalTrace()),
+            config=config, paths=SimpleNamespace(trial_dir=tmp_path),
+            logger=logging.getLogger(__name__), _is_agent_environment_stopped=False,
+        )
+
+        async def run():
+            await Trial._stop_agent_environment(trial)
+            return SimpleNamespace(exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 1}))
+
+        trial.run = run
+        return trial
+
+    cleanup = AsyncMock(side_effect=stop)
+    monkeypatch.setattr(DockerEnvironment, "stop", lambda self, delete: cleanup(self, delete))
+    monkeypatch.setattr(Trial, "create", create)
+    task = asyncio.create_task(run_trial(
+        task_path=tmp_path, trials_dir=tmp_path, environment="docker", tokenizer=None, decode=None,
+        config=TerminalConfig(), docker_pids_limit=128,
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if cancel:
+            task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done() and overlays[0].exists()
+    finally:
+        release.set()
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert (await task)[1] == {"reward": 1}
+    cleanup.assert_awaited_once()
+    assert not overlays[0].exists()

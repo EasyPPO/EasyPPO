@@ -17,6 +17,20 @@ logger = logging.getLogger(__name__)
 def _write_shard(target: Path, roots: list[Path]) -> None:
     import zstandard as zstd
 
+    incomplete = set()
+
+    def readable(member):
+        # A dead container can leave root-owned logs on a bind mount.
+        # Skip inaccessible subtrees before tar writes their headers.
+        if member.isfile() or member.isdir():
+            path = root.parent / member.name
+            mode = os.R_OK | os.X_OK if member.isdir() else os.R_OK
+            if not os.access(path, mode):
+                logger.warning("Skipping unreadable trial log %s, retaining staging at %s", path, root)
+                incomplete.add(root)
+                return None
+        return member
+
     with volume_access(target):
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.tmp")
@@ -25,13 +39,15 @@ def _write_shard(target: Path, roots: list[Path]) -> None:
                 with zstd.ZstdCompressor(level=1).stream_writer(raw, closefd=False) as compressed:
                     with tarfile.open(fileobj=compressed, mode="w|", bufsize=1024 * 1024) as tar:
                         for root in roots:
-                            tar.add(root, arcname=root.name, recursive=True)
+                            tar.add(root, arcname=root.name, recursive=True, filter=readable)
             os.replace(tmp, target)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
     # Never remove staging before the finished shard is published.
     for root in roots:
+        if root in incomplete:
+            continue
         try:
             shutil.rmtree(root)
         except OSError:

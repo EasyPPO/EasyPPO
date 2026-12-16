@@ -333,3 +333,38 @@ async def test_eval_timeout_before_first_completion_keeps_verdict(monkeypatch, t
     [sample] = output.samples
     assert sample.reward == 1 and sample.metadata["submitted"] is False
     assert sample.status == Sample.Status.TRUNCATED and sample.response_length == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evaluation", [False, True])
+async def test_missing_docker_task_mount_only_discards_one_draw(tmp_path, evaluation):
+    args = args_for(tmp_path)
+    args.terminal_environment = "docker"
+    args.terminal_agent_protocol = "terminus-2"
+    result = await miles_terminal.generate(SimpleNamespace(
+        args=args, sample=Sample(index=1, metadata={"task_path": "missing"}), evaluation=evaluation,
+        state=SimpleNamespace(tokenizer=Tokenizer()), sampling_params={},
+    ))
+    assert result.samples.status == Sample.Status.ABORTED
+    assert result.samples.metadata["terminal_infra_failure_type"] == "FileNotFoundError"
+    assert result.samples.reward == (0.0 if evaluation else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evaluation", [False, True])
+async def test_worker_staging_failure_isolated_before_harbor(monkeypatch, tmp_path, evaluation):
+    from agentic_critic import terminal_workers
+
+    args = args_for(tmp_path)
+    args.terminal_environment = "docker"
+    worker = SimpleNamespace(state=SimpleNamespace(args=args), evaluation=evaluation, archive_writer=object())
+
+    def no_space(**kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(terminal_workers, "tempfile", SimpleNamespace(mkdtemp=no_space))
+    run = terminal_workers.TerminalWorker.__ray_metadata__.modified_class.run
+    output = await run(worker, Sample(index=1, metadata={"task_path": "task"}), {})
+    assert output.samples.status == Sample.Status.ABORTED
+    assert output.samples.metadata["terminal_infra_failure_type"] == "OSError"
+    assert output.samples.reward == (0.0 if evaluation else None)

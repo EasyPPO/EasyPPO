@@ -105,8 +105,8 @@ async def test_trial_failure_and_reward_contract(monkeypatch, tmp_path, error, h
             assert config.environment.import_path == "agentic_critic.harbor_modal:TerminalModalEnvironment"
             assert config.environment.type is None
         else:
-            assert config.environment.type == "docker"
-            assert config.environment.import_path is None
+            assert config.environment.type is None
+            assert config.environment.import_path == "agentic_critic.harbor_docker:TerminalDockerEnvironment"
         return SimpleNamespace(
             config=config,
             agent=SimpleNamespace(bind=lambda **kw: None, trace=trace),
@@ -181,9 +181,10 @@ async def test_harbor_command_timeout_recovers_but_infrastructure_failure_propag
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["docker", "modal"])
 @pytest.mark.parametrize("ending", ["Submitted", "TurnLimit", "AgentTimeoutError", "ContextLimit", "EpisodeTokenLimit", "SessionEnded"])
 @pytest.mark.parametrize("evaluation", [False, True])
-async def test_terminus_verifier_policy(monkeypatch, tmp_path, ending, evaluation):
+async def test_terminus_verifier_policy(monkeypatch, tmp_path, ending, evaluation, environment):
     from unittest.mock import AsyncMock
 
     from harbor.models.verifier.result import VerifierResult
@@ -208,7 +209,7 @@ async def test_terminus_verifier_policy(monkeypatch, tmp_path, ending, evaluatio
         monkeypatch.setattr(SingleStepTrial, name, AsyncMock())
 
     actual, rewards, _ = await run_trial(
-        task_path=make_task(tmp_path), trials_dir=tmp_path / "trials", environment="docker",
+        task_path=make_task(tmp_path), trials_dir=tmp_path / "trials", environment=environment,
         tokenizer=Tokenizer(), decode=None, config=TerminalConfig(), agent_protocol="terminus-2", evaluation=evaluation,
     )
     should_grade = evaluation or ending == "Submitted"

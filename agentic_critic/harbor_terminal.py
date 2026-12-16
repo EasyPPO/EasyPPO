@@ -7,7 +7,7 @@ in-process episode; no global registry or external agent server is needed.
 import asyncio
 import logging
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -22,7 +22,7 @@ from harbor.trial.trial import Trial
 
 from agentic_critic.fcs_env import DEFAULT_MAX_SUBMISSIONS, DEFAULT_MAX_TURNS
 from agentic_critic.task_integrity import TaskIntegrityCheckError, protected_digests
-from agentic_critic.terminal_env import TerminalAgent, TerminalTrace
+from agentic_critic.terminal_env import TerminalAgent, TerminalTrace, finish_write
 
 
 class SandboxInfrastructureFailure(RuntimeError):
@@ -67,12 +67,15 @@ def _docker_trial_failure(error, location, *, starting):
     kind = error.exception_type
     message = error.exception_message
     trace = getattr(error, "exception_traceback", "")
+    # Compose embeds build output in the exception text. Python errors printed
+    # by a Dockerfile are not exceptions raised by the rollout worker.
+    if message:
+        trace = trace.replace(f"{kind}: {message}", f"{kind}: ")
     # asyncio.wait_for implements timeouts by cancelling the awaited task. Only
     # a top-level CancelledError represents cancellation in a timeout traceback.
     wrapped = {line.partition(":")[0].rsplit(".", 1)[-1] for line in trace.splitlines()}
     detail = message.lower()
-    if (kind in _FATAL_ERRORS or _MODEL_ERROR_NOTE in trace or wrapped & (_FATAL_ERRORS - {"CancelledError"})
-            or ("permission denied" in detail and "docker.sock" in detail)):
+    if kind in _FATAL_ERRORS or _MODEL_ERROR_NOTE in trace or wrapped & (_FATAL_ERRORS - {"CancelledError"}):
         return None
     transient = kind in {
         "EnvironmentStartTimeoutError", "TimeoutError", "ConnectionError", "ConnectionResetError",
@@ -147,6 +150,17 @@ class MiniSweTerminalAgent(BaseAgent):
             self.trace.write_trajectory(agent.messages, self.logs_dir)
 
 
+@contextmanager
+def _trial_files(environment, task_path):
+    # Task mounts and the temporary Compose overlay can fail before Trial.create.
+    try:
+        yield
+    except (OSError, ValueError) as exc:
+        if environment != "docker":
+            raise
+        raise SandboxInfrastructureFailure(type(exc).__name__, f"{task_path}: {exc}") from exc
+
+
 async def run_trial(
     *,
     task_path: Path,
@@ -211,7 +225,8 @@ async def run_trial(
     if evaluation and metadata.get("dataset") == "terminal-bench-2.1":
         timeout_floor = max(7200, timeout_floor or 0)
     if timeout_floor is not None or max_agent_timeout_sec is not None:
-        task_config = HarborTaskConfig.model_validate_toml((task_path / "task.toml").read_text())
+        with _trial_files(environment, task_path):
+            task_config = HarborTaskConfig.model_validate_toml((task_path / "task.toml").read_text())
         timeout = task_config.agent.timeout_sec
         if timeout is not None:
             if timeout_floor is not None:
@@ -237,6 +252,10 @@ async def run_trial(
         environment_kwargs["modal_vm_runtime"] = True
         if "EASYPPO_TERMINAL_MODAL_APP" in os.environ:
             environment_kwargs["app_name"] = os.environ["EASYPPO_TERMINAL_MODAL_APP"]
+    adapters = {
+        "modal": "agentic_critic.harbor_modal:TerminalModalEnvironment",
+        "docker": "agentic_critic.harbor_docker:TerminalDockerEnvironment",
+    }
     trial_config = TrialConfig(
         task=TaskConfig(path=task_path),
         trials_dir=trials_dir,
@@ -248,8 +267,8 @@ async def run_trial(
         # Concurrent Modal VM provisioning needs headroom beyond local builds.
         environment_build_timeout_multiplier=6.0 if environment == "modal" else None,
         environment=EnvironmentConfig(
-            type=environment if environment != "modal" else None,
-            import_path="agentic_critic.harbor_modal:TerminalModalEnvironment" if environment == "modal" else None,
+            type=None if environment in adapters else environment,
+            import_path=adapters.get(environment),
             # Keep the optional Modal backend's validated DinD transport.
             env={"COMPOSE_BAKE": "false"} if environment == "modal" else {},
             override_memory_mb=memory_mb,
@@ -265,10 +284,11 @@ async def run_trial(
                 service["runtime"] = docker_runtime
             if docker_pids_limit is not None:
                 service["pids_limit"] = docker_pids_limit
-            directory = stack.enter_context(TemporaryDirectory(prefix="easyppo-compose-"))
-            overlay = Path(directory) / "compose.yaml"
-            overlay.write_text(yaml.safe_dump({"services": {"main": service}}))
-            trial_config.environment.extra_docker_compose.append(overlay)
+            with _trial_files(environment, task_path):
+                directory = stack.enter_context(TemporaryDirectory(prefix="easyppo-compose-", ignore_cleanup_errors=True))
+                overlay = Path(directory) / "compose.yaml"
+                overlay.write_text(yaml.safe_dump({"services": {"main": service}}))
+                trial_config.environment.extra_docker_compose.append(overlay)
         return await _run_harbor_trial(
             trial_config, environment=environment, tokenizer=tokenizer, decode=decode, config=config,
             terminus=terminus, evaluation=evaluation, episode_budget_notices=episode_budget_notices,
@@ -352,6 +372,13 @@ async def _run_harbor_trial(
                 logging.getLogger(__name__).exception("%s trial failed at %s", environment, trial.paths.trial_dir)
                 raise failure from exc
         raise
+    finally:
+        # Harbor shields stop() but may return while it is still running.
+        # Join the same cleanup before releasing the temporary Compose file.
+        if environment == "docker" and getattr(trial, "_is_agent_environment_stopped", False):
+            await finish_write(trial.agent_environment.stop(delete=trial_config.environment.delete))
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
     trace = trial.agent.trace
     if result.exception_info is not None:
         error = result.exception_info
@@ -369,7 +396,7 @@ async def _run_harbor_trial(
             )
     if terminus and not evaluation and trace.exit_status != "Submitted":
         return trace, {}, str(trial.paths.trial_dir)
-    if result.verifier_result is None or result.verifier_result.rewards is None:
+    if result.verifier_result is None or not result.verifier_result.rewards:
         message = f"Harbor trial {trial.paths.trial_dir} returned no verifier reward"
         if classify:
             raise SandboxInfrastructureFailure("MissingVerifierReward", message)

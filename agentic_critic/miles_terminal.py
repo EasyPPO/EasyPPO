@@ -280,7 +280,7 @@ async def _generate(input):
         if not args.terminal_tasks_dir:
             raise ValueError("Relative task_path requires --terminal-tasks-dir")
         task_path = Path(args.terminal_tasks_dir) / task_path
-    if not (task_path / "task.toml").is_file():
+    if args.terminal_environment != "docker" and not (task_path / "task.toml").is_file():
         raise ValueError(f"Not a Harbor task directory: {task_path}")
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
 

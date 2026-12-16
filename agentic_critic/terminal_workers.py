@@ -33,7 +33,7 @@ class TerminalWorker:
         )
 
     async def run(self, sample, sampling_params):
-        from agentic_critic.miles_terminal import _generate
+        from agentic_critic.miles_terminal import _discarded_output, _DiscardedTrial, _generate
         from agentic_critic.terminal_env import finish_write
         from miles.rollout.base_types import GenerateFnInput
 
@@ -42,21 +42,34 @@ class TerminalWorker:
 
         # Each invocation owns a local root, including startup retries.
         # Do not mutate shared worker state: Ray handles concurrent calls.
-        root = Path(tempfile.mkdtemp(prefix="easyppo-trial-", dir="/tmp"))
+        try:
+            root = Path(tempfile.mkdtemp(prefix="easyppo-trial-", dir="/tmp"))
+        except OSError as exc:
+            if self.state.args.terminal_environment != "docker":
+                raise
+            logging.getLogger(__name__).warning("Docker trial staging failed: %s", exc)
+            failure = _DiscardedTrial(type(exc).__name__, str(exc), infrastructure=True)
+            request = GenerateFnInput(self.state, sample, sampling_params, evaluation=self.evaluation)
+            return _discarded_output(request, failure, sample.metadata or {})
         state = SimpleNamespace(**vars(self.state), terminal_trial_root=root)
         archive = None
         try:
             output = await _generate(GenerateFnInput(state, sample, sampling_params, evaluation=self.evaluation))
         finally:
-            if any(root.iterdir()):
+            try:
+                has_logs = any(root.iterdir())
+                if not has_logs:
+                    root.rmdir()
+            except OSError:
+                logging.getLogger(__name__).warning("Could not inspect trial staging %s", root, exc_info=True)
+                has_logs = False
+            if has_logs:
                 async def enqueue():
                     return await self.archive_writer.enqueue.remote(str(root))
 
                 # Transfer ownership only after Harbor teardown, including cancellation.
                 # The RPC queues a path, not the trace or top-k arrays.
                 archive = await finish_write(enqueue())
-            else:
-                root.rmdir()
         if archive is not None:
             for item in output.samples if isinstance(output.samples, list) else [output.samples]:
                 item.metadata["trial_archive"] = archive

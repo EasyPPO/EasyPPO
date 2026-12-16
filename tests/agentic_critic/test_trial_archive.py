@@ -74,3 +74,31 @@ async def test_archive_failure_retains_staging(tmp_path, monkeypatch):
         assert root.exists()
     finally:
         await _stop(writer)
+
+
+@pytest.mark.asyncio
+async def test_unreadable_sandbox_log_does_not_poison_shared_writer(tmp_path, monkeypatch, caplog):
+    import os
+
+    zstd = pytest.importorskip("zstandard")
+    writer = TrialArchiveWriter(tmp_path / "archives", shard_trials=2)
+    broken, healthy, later = [_trial(tmp_path, name) for name in ("broken", "healthy", "later")]
+    private = broken / "container.log"
+    private.write_text("root-owned")
+    access = os.access
+    monkeypatch.setattr(os, "access", lambda path, *a, **kw: Path(path) != private and access(path, *a, **kw))
+    try:
+        path = await writer.enqueue(broken)
+        assert await writer.enqueue(healthy) == path
+        await writer.flush()
+        assert private.exists() and not healthy.exists()
+        assert str(private) in caplog.text
+        with open(path, "rb") as raw, zstd.ZstdDecompressor().stream_reader(raw) as stream:
+            with tarfile.open(fileobj=stream, mode="r|") as tar:
+                data = {item.name: tar.extractfile(item).read() for item in tar if item.isfile()}
+        assert data == {"broken/result.json": b"broken", "healthy/result.json": b"healthy"}
+        await writer.enqueue(later)
+        await writer.flush()
+        assert not later.exists()
+    finally:
+        await _stop(writer)

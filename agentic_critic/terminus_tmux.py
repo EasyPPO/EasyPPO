@@ -115,7 +115,16 @@ class TerminusTmuxEnvironment:
             command = f"export TMUX_TMPDIR={shlex.quote(self.directory)}\n{command}"
         if env is not None:
             kwargs["env"] = env
-        return await self._environment.exec(command, **kwargs)
+        result = await self._environment.exec(command, **kwargs)
+        # Harbor Docker combines stderr with stdout. Keep the send guard's
+        # header on stdout so recovery retries only the failed tmux client.
+        if result.return_code and result.stderr is None and result.stdout:
+            line, sep, body = result.stdout.partition("\n")
+            if sep and re.fullmatch(r"\d*\|\d+\|\d+\|(?:INT|QUIT|TERM|KILL|held)?", line):
+                result.stdout, result.stderr = line + sep, body
+            else:
+                result.stdout, result.stderr = "", result.stdout
+        return result
 
     async def bind(self):
         info = await self._raw(

@@ -26,6 +26,7 @@ async def terminal(tmp_path_factory, request):
     private = root / "private"
     guest = "/var/tmp/tmux-Test1234"
     calls = []
+    shell = getattr(request, "param", "bash")
 
     class LocalSandbox:
         default_user = None
@@ -40,14 +41,19 @@ async def terminal(tmp_path_factory, request):
             assert command.startswith(f"export TMUX_TMPDIR={guest}\n")
             command = command.replace(guest, str(private)).replace("/logs/agent/terminus_2.pane", str(root / "pane.log")).replace("/tmp/.harbor-tmux-paste-", str(root / "paste-"))
             proc = subprocess.run(
-                [getattr(request, "param", "bash"), "-c", command],
+                ["bash" if shell == "docker" else shell, "-c", command],
                 cwd=root,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT if shell == "docker" else subprocess.PIPE,
                 text=True,
                 timeout=5,
                 env={**os.environ, "HISTFILE": "/dev/null"},
             )
-            return ExecResult(return_code=proc.returncode, stdout=proc.stdout.replace(str(private), guest), stderr=proc.stderr.replace(str(private), guest))
+            return ExecResult(
+                return_code=proc.returncode,
+                stdout=proc.stdout.replace(str(private), guest),
+                stderr=proc.stderr.replace(str(private), guest) if proc.stderr is not None else None,
+            )
 
     agent = MilesTerminus2(logs_dir=root, model_name="Qwen/Qwen3.5-9B", parser_name="xml", record_terminal_session=False)
     try:
@@ -101,6 +107,7 @@ async def test_pane_shell_and_harbor_paste_threshold(terminal):
     assert (root / "payload").read_text() == payload
 
 
+@pytest.mark.parametrize("terminal", ["bash", "docker"], indirect=True)
 @pytest.mark.parametrize("client", ["observe", "send", "has-session"])
 async def test_unlinked_socket_recovers_original_server_and_pane(terminal, client):
     agent, calls, root = terminal
