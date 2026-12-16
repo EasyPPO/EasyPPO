@@ -202,7 +202,7 @@ def _get_rollout_key(sample: Sample, position: int) -> tuple[str, int | None, in
 
 
 def _compute_episode_metrics(samples: list[Sample]) -> dict[str, float]:
-    """Aggregate response tokens and terminal exit reasons per original rollout.
+    """Aggregate response tokens, turns and terminal exit reasons per original rollout.
 
     Session compaction can split one rollout into several training samples.
     Sibling samples share a rollout ID, so their lengths are summed before
@@ -212,9 +212,16 @@ def _compute_episode_metrics(samples: list[Sample]) -> dict[str, float]:
     effective_lengths_by_rollout: dict[tuple[str, int | None, int], int] = {}
     total_lengths_by_rollout: dict[tuple[str, int | None, int], int] = {}
     exit_statuses = {}
+    turns_by_rollout = {}
+    summary_errors_by_rollout = {}
     for position, sample in enumerate(samples):
         rollout_key = _get_rollout_key(sample, position)
-        if status := (sample.metadata or {}).get("exit_status"):
+        metadata = sample.metadata or {}
+        if (turns := metadata.get("episode_turns")) is not None:
+            turns_by_rollout[rollout_key] = turns
+        if (failed := metadata.get("summary_format_error")) is not None:
+            summary_errors_by_rollout[rollout_key] = failed
+        if status := metadata.get("exit_status"):
             exit_statuses[rollout_key] = status
         effective_response_length = 0 if sample.remove_sample else sample.effective_response_length
         effective_lengths_by_rollout[rollout_key] = (
@@ -229,6 +236,12 @@ def _compute_episode_metrics(samples: list[Sample]) -> dict[str, float]:
         compute_statistics(list(effective_lengths_by_rollout.values())),
         "episode_response_length/",
     )
+    if turns_by_rollout:
+        log_dict["episode_turns/mean"] = sum(turns_by_rollout.values()) / len(turns_by_rollout)
+    if summary_errors_by_rollout:
+        failures = sum(summary_errors_by_rollout.values())
+        log_dict["summary_format_error/count"] = failures
+        log_dict["summary_format_error/ratio"] = failures / len(summary_errors_by_rollout)
     if exit_statuses:
         counts = Counter(exit_statuses.values())
         for metric, status in (("episode_token_limit", "EpisodeTokenLimit"), ("turn_limit", "TurnLimit")):

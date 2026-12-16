@@ -182,7 +182,10 @@ async def test_harbor_command_timeout_recovers_but_infrastructure_failure_propag
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("environment", ["docker", "modal"])
-@pytest.mark.parametrize("ending", ["Submitted", "TurnLimit", "AgentTimeoutError", "ContextLimit", "EpisodeTokenLimit", "SessionEnded"])
+@pytest.mark.parametrize(
+    "ending",
+    ["Submitted", "TurnLimit", "AgentTimeoutError", "ContextLimit", "EpisodeTokenLimit", "SessionEnded", "SummaryFormatError"],
+)
 @pytest.mark.parametrize("evaluation", [False, True])
 async def test_terminus_verifier_policy(monkeypatch, tmp_path, ending, evaluation, environment):
     from unittest.mock import AsyncMock

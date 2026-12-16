@@ -724,6 +724,19 @@ class TestCiPrefillLagMetrics:
 
 
 class TestLogRolloutData:
+    def test_mean_turns_counts_each_episode_once_and_skips_unknown_counts(self, monkeypatch):
+        logged = {}
+        monkeypatch.setattr("miles.ray.rollout.metrics.tracking.log", lambda args, payload, **kw: logged.update(payload))
+        samples = make_samples_grouped(1, 4)
+        for sample, rollout_id, turns in zip(samples, [0, 0, 1, 2], [12, 12, 0, None], strict=True):
+            sample.rollout_id = rollout_id
+            sample.metadata["episode_turns"] = turns
+            sample.metadata["summary_format_error"] = rollout_id == 0
+        log_rollout_data(0, make_args(log_passrate=False), samples, None, 1.0)
+        assert logged["rollout/episode_turns/mean"] == 6
+        assert logged["rollout/summary_format_error/count"] == 1
+        assert logged["rollout/summary_format_error/ratio"] == pytest.approx(1 / 3)
+
     def test_the_model_id_comes_from_the_caller_not_from_the_args(self, monkeypatch):
         """One rollout executor serves every policy, so the id must travel with the call, not with the run."""
         calls: list[tuple[dict, str]] = []
@@ -768,10 +781,12 @@ class TestEvalMetrics:
         ]:
             sample = make_sample(group_index=None, index=index, rollout_id=index)
             sample.metadata.update(segment=segment, harbor_rewards={}, exit_status=status, submitted=status == "Submitted")
+            sample.metadata["episode_turns"] = {0: 250, 2: 30, 3: 20}[index]
             samples.append(sample)
         data = {"tb": {"samples": samples, "rewards": [1, 1, 0, 1], "n_samples_per_eval_prompt": 2}}
         logged = log_eval_rollout_data(0, make_args(log_passrate=True), data)
         assert logged["eval/tb"] == logged["eval/tb/verdict"] == 2 / 3
+        assert logged["eval/tb/episode_turns/mean"] == 100
         assert logged["eval/tb/submit_only"] == 1 / 3
         assert logged["eval/tb-pass@1"] == 0.75
         assert logged["eval/tb-pass@2"] == 1

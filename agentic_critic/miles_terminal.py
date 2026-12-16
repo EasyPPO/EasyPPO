@@ -343,6 +343,8 @@ async def _generate(input):
     trace, rewards, trial_dir = result
     if terminus:
         metadata["submitted"] = trace.exit_status == "Submitted"
+        metadata["episode_turns"] = trace.n_turns
+        metadata["summary_format_error"] = any(call.get("summary_status") == "format_error" for call in trace.calls)
     if terminus and not input.evaluation and not metadata["submitted"]:
         reward, reward_metadata = 0.0, {"reward_mode": "native", "reward_fallback": "unsubmitted"}
     else:

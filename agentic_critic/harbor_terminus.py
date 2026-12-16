@@ -19,9 +19,35 @@ from agentic_critic.terminus_tmux import TerminusTmuxEnvironment
 
 ETL_SMOKE_TASK_ID = "task_002307_b945c419"
 _CONFIRMATION_PROMPT = "Are you sure you want to mark the task as complete?"
+_SUMMARY_REQUEST = """You are about to hand off your work to another AI agent.
+
+Summarize your progress so the next agent can continue
+from where you left off. Include important findings,
+modified files, commands and their results, unresolved
+issues, and the next concrete steps.
+
+For this reply only, suspend the terminal interaction
+protocol. Do not execute commands or submit the task.
+
+Return only a plain-text summary enclosed in <summary>
+and </summary> tags.
+
+<summary>
+Your summary here
+</summary>"""
+_RESUME = (
+    "Continue in the same terminal. Build on verified work and the last observation. "
+    "Resume the original terminal XML protocol. Return one <response> with "
+    "<analysis>, <plan> and <commands>. Do not summarize again."
+)
+_PROTOCOL_TAG = re.compile(
+    r"</?(?:summary|response|analysis|plan|commands|keystrokes|task_complete|think|tool_call)\b", re.I
+)
 
 
 class _TerminusSession(TerminalAgent):
+    evaluation = False
+
     async def _complete(self, messages, *, limit, kind):
         if self.trace.generated_tokens >= self.options.max_total_tokens:
             raise EpisodeLimit("EpisodeTokenLimit")
@@ -33,26 +59,25 @@ class _TerminusSession(TerminalAgent):
             raise
 
     def _summary_request(self):
-        request = super()._summary_request()
-        request[-1]["content"] += (
-            " Describe the current terminal state in those four sections. "
-            "Pause the terminal XML protocol for this reply and write the handoff in plain text."
-        )
-        return request
+        return self.messages + [{"role": "user", "content": _SUMMARY_REQUEST}]
 
     def _summary_resume(self, summary: str, *, token_limit: int) -> list[dict] | None:
-        # SGLang can include Qwen's reasoning and EOS in its text response.
-        visible = summary.partition("<|im_end|>")[0].partition("<|endoftext|>")[0]
-        if self.options.enable_thinking and self.trace.calls[-1]["finish_reason"] == "length" and "</think>" not in visible:
-            visible = ""
-        visible = visible.rsplit("</think>", 1)[-1].strip()
-        if visible.startswith("<think>"):
-            visible = ""
-        if visible.startswith("<response>"):
-            parsed = _TerminusXMLParser().parse_response(visible)
-            if not parsed.error and (parsed.analysis or parsed.plan):
-                visible = "\n".join(filter(None, (parsed.analysis, parsed.plan)))
-        return super()._summary_resume(visible, token_limit=token_limit)
+        call = self.trace.calls[-1]
+        if call["finish_reason"] == "length" and self.trace.generated_tokens >= self.options.max_total_tokens:
+            raise EpisodeLimit("EpisodeTokenLimit")
+
+        # SGLang may include Qwen reasoning and EOS. Keep shell operators in the body verbatim.
+        text = summary.partition("<|im_end|>")[0].partition("<|endoftext|>")[0]
+        visible = text.split("</think>", 1)[-1].strip()
+        match = re.fullmatch(r"<summary>(.*?)</summary>", visible, re.DOTALL)
+        body = match[1].strip() if match else ""
+        if call["finish_reason"] == "length" or not body or _PROTOCOL_TAG.search(body):
+            self.trace.n_format_errors += 1
+            call["summary_status"] = "format_error"
+            if not self.evaluation:
+                raise EpisodeLimit("SummaryFormatError")
+            return None  # Keep recent turns for evaluation without replaying malformed markup.
+        return super()._summary_resume(body, token_limit=token_limit, resume_instruction=_RESUME)
 
     def _record_completion(self, messages, prompt, result, *, kind):
         if result.finish_reason == "length" and not result.tokens:
@@ -206,10 +231,10 @@ class MilesTerminus2(Terminus2):
         return MilesTerminalLLM()
 
     def bind(self, *, tokenizer, decode, config, episode_budget_notices: bool = True, evaluation: bool = False):
-        self._evaluation = evaluation
         self._acted = False
         self._unusable_turns = 0
         self._llm.bind(tokenizer, decode, config, episode_budget_notices=episode_budget_notices)
+        self._llm.session.evaluation = evaluation
         if type(self._parser) is TerminusXMLPlainParser:
             self._parser = _TerminusXMLParser()
         self.trace = self._llm.session.trace
@@ -296,7 +321,7 @@ fi
         self.trace.n_commands += len(commands)
         usable = not error and (bool(commands) or is_complete)
         self.trace.n_format_errors += int(not usable)
-        if not self._evaluation:
+        if not self._llm.session.evaluation:
             if usable:
                 self._acted = True
                 self._unusable_turns = 0
@@ -345,6 +370,8 @@ fi
             self.trace.exit_status = str(exc)
             self.trace.truncated = True
         finally:
+            # Use Harbor's turn budget counter. Compaction and retries can add model calls within a turn.
+            self.trace.n_turns = self._n_episodes
             context.n_input_tokens = sum(call["prompt_tokens"] for call in self.trace.calls)
             context.n_output_tokens = self.trace.generated_tokens
             await finish_write(asyncio.to_thread(self.trace.write_trajectory, self._llm.session.messages, self.logs_dir))

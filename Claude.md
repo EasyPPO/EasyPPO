@@ -478,13 +478,30 @@ repeat `--terminal-docker-compose PATH` to add Compose overlays in order.
 |---|---|
 | Async rollout | 32 prompts × 12 trajectories per batch. The finished-group buffer holds six batches (192 groups). Each training rollout engine serves up to 512 requests. Ray actors handle HTTP POSTs by default (disable with `--no-use-distributed-post`). Weight publication uses `in_place`. Each training prompt group shares its own radix cache namespace. Maximum weight staleness is 5 updates. |
 | Generation | Terminus-2 XML, up to 250 turns, 32,768 context tokens, up to 8,192 new tokens per action. Incremental tmux observations collapse repeated command and heredoc echo, keeping the closing line and any pending input visible. The episode budget is 102,400 generated tokens including summaries. Training warns when the remaining budget reaches or falls below 24,576 and 8,192 tokens. Other turns after the first warning show a one-line status. Evaluation omits budget notices. |
-| Compaction | At 24,576 context tokens, request a visible four-section handoff covering modified files, verified commands and results, unresolved errors, and the next check. Allow up to 6,144 new tokens including thinking. Resume with the original task, visible summary and, when available, the tails of the last visible action and observation (up to 2,000 and 4,000 characters, shortened to fit). An empty visible summary falls back to recent turns. Completion confirmations skip budget notices and defer compaction if at least 1,024 context tokens remain for the reply. |
+| Compaction | At 24,576 context tokens, request a plain-text handoff covering key findings, modified files, commands and results, unresolved issues and next steps. Allow up to 6,144 new tokens including thinking. Resume with the original task, visible summary and, when available, the tails of the last visible action and observation (up to 2,000 and 4,000 characters, shortened to fit). See the summary format and failure handling below. Completion confirmations skip budget notices and defer compaction if at least 1,024 context tokens remain for the reply. |
 | Updates | 150 batches, first 30 critic-only. Eight critic updates of 48 trajectories each for a full batch (LR 5e-6, value clip 0.2, value loss coefficient 0.5). One actor update per subsequent batch (LR 2e-6, no warmup). |
 | Critic resources | The critic inherits optimizer CPU offload by default. Pass `--no-critic-optimizer-cpu-offload` to keep its optimizer on GPU. On B200, the full-detach critic uses two-pass FA4 for detached attention gradients. `--balance-by-flops` distributes episodes by estimated compute. |
 | Critic weighting | Inverse prompt return STD with floor `1 / (2 * sqrt(n))` for binary rewards in {0, 1}. The configured group size n = 12 gives 0.1443375673, including for partial groups. |
 | Actor loss | Give each prompt equal weight in advantage normalization and actor loss reduction (`--normalize-advantages --ppo-prompt-mean`). Score centering with PPO advantages, sampled rollout log probabilities, top-32 candidates and TIS clipped at 2. Fused log probabilities with in-place backward. W&B logs actor entropy as `train/entropy_loss` with entropy coefficient 0. |
 | Memory and kernels | Per-GPU input budgets are 184,320 tokens per actor microbatch and 256,000 per critic microbatch. At TP2 with sequence parallelism, full-size fused score-centering actor packs and GDN critic packs require full, uniform activation recomputation one layer at a time on 191.5 GB B200s (`--recompute-granularity full --recompute-method uniform --recompute-num-layers 1`). SGLang uses a 0.92 static memory fraction, Triton dense attention on Blackwell and FA3 with `--gpu-arch hopper`. Trainer linear attention uses FLA. |
 | Evaluation and checkpoints | Evaluate the base model, every 10 batches and at the final batch on 89 tasks × 5 trials (temperature 1.0, top-p 1.0, top-k -1, inherited from training). If two evaluations are still pending when another is due, wait for the oldest (do not lower `--eval-interval` to 5 on the 2-GPU eval allocation, where one 445-trial evaluation takes ~1.6 h and stalls training). Save every 5 batches and at the final batch. Background checkpoint writing is enabled by default (`--async-save --use-persistent-ckpt-worker`; pass `--no-async-save` to write synchronously). Evaluation-snapshot saves with a commit hook and the final save are synchronous. Keep the latest three complete actor, critic and rollout checkpoint sets plus the last critic-only checkpoint (step 29 by default). |
+
+**Terminus compaction.** The [handoff and resume prompts](agentic_critic/harbor_terminus.py)
+request one nonempty `<summary>...</summary>` block with free-form text. The
+harness checks the wrapper and rejects nested terminal protocol tags, extra
+text outside the block and truncated summaries. The content is not graded.
+Only the body goes into the new actor context, followed by
+available action and observation tails and a reminder to resume XML actions.
+Each compaction makes one summary attempt. In training, a malformed summary
+immediately ends the episode with `SummaryFormatError`. All segments receive
+zero reward, including segments before an earlier successful compaction.
+The failed summary tokens remain in the training loss. Regular terminal
+actions keep their existing XML recovery rules. Evaluation falls back
+to recent turns and retains verifier scoring. Exhausting the episode token
+budget during generation takes precedence over a summary length error.
+W&B reports `summary_format_error/{count,ratio}` under `rollout/` and
+`eval/tb21/` for episodes with at least one bad summary. The denominator
+includes all episodes reporting this flag, even if no compaction occurred.
 
 Both critic modes drop draws whose complete chronological history exceeds the
 critic token budget, including on resume. Modal and Docker retry transient sandbox
@@ -513,6 +530,10 @@ failures have cumulative counts in `infra/failed_draws` and
 `infra/by_type/<exception>`. Counts by exception type appear under
 `rollout/fully_async/terminal_infra_failures` per interval and
 `eval/tb21/terminal_infra_failures` per evaluation.
+
+W&B reports `episode_turns/mean` under `rollout/` and `eval/tb21/` for Terminus.
+It averages Harbor's turn counter once per episode with a recorded count, including
+episodes that hit the turn limit. Summary calls and retries add no extra turns.
 
 W&B reports `episode_token_limit/{count,ratio}` and `turn_limit/{count,ratio}` under `rollout/` and `eval/tb21/`. Each episode with a recorded exit status counts once, including across compaction. Each pass@k averages prompts with at least k observed draws. At each training dequeue, `rollout/fully_async/queue_reward_sum_at_get` sums episode rewards across all groups left after staleness filtering, including the batch being taken.
 

@@ -108,7 +108,7 @@ def test_terminus_episode_budget_thresholds():
 @pytest.mark.parametrize("extra_room", [512, 0, -1])
 async def test_terminus_confirmation_compaction(max_new_tokens, extra_room):
     from harbor.llms.chat import Chat
-    from agentic_critic.harbor_terminus import MilesTerminalLLM
+    from agentic_critic.harbor_terminus import MilesTerminalLLM, _SUMMARY_REQUEST
 
     tokenizer = Tokenizer()
     prompts = []
@@ -118,8 +118,8 @@ async def test_terminus_confirmation_compaction(max_new_tokens, extra_room):
     async def decode(prompt, limit):
         text = tokenizer.decode(prompt)
         prompts.append(text)
-        if "Summarize progress for a fresh context" in text:
-            return completion("Check the remaining files.")
+        if _SUMMARY_REQUEST in text:
+            return completion("<summary>Check the remaining files.</summary>")
         return completion(decline if question in text else "<task_complete>true</task_complete>")
 
     config = TerminalConfig(
@@ -169,6 +169,7 @@ async def test_terminus_rollout_budget_notices(monkeypatch, tmp_path, evaluation
         for observation in ("task", "first observation", "next observation"):
             await chat.chat(observation)
         trial.agent.trace.exit_status = "TurnLimit"
+        trial.agent.trace.n_turns = 3
         return SimpleNamespace(exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 1.0}))
 
     monkeypatch.setattr(Trial, "run", run)
@@ -188,6 +189,7 @@ async def test_terminus_rollout_budget_notices(monkeypatch, tmp_path, evaluation
         )
     )
     assert result.samples[-1].metadata["submitted"] is False
+    assert all(s.metadata["episode_turns"] == 3 for s in result.samples)
     assert result.samples[-1].reward == float(evaluation)
     history = tokenizer.decode(result.samples[-1].tokens)
     assert "next observation" in history
@@ -200,12 +202,99 @@ async def test_terminus_rollout_budget_notices(monkeypatch, tmp_path, evaluation
         assert history.count(label) == 2
 
 
+@pytest.mark.parametrize("bad_summary", [
+    "note</think><|im_end|>",
+    "<response><analysis>ETL progress</response>",
+    "plain text",
+    "<summary>incomplete",
+    "<summary>  </summary>",
+    "<summary>one</summary><summary>two</summary>",
+    "<summary>done <task_complete>true</task_complete></summary>",
+    "<summary>ok</summary> extra",
+])
+@pytest.mark.parametrize("prior_compaction", [False, True])
+async def test_terminus_invalid_summary_zeroes_training_episode_without_retry(
+    monkeypatch, tmp_path, bad_summary, prior_compaction
+):
+    from harbor.agents.terminus_2.terminus_2 import Terminus2
+    from harbor.llms.chat import Chat
+    from harbor.models.agent.context import AgentContext
+    from harbor.trial.trial import Trial
+
+    from agentic_critic import miles_terminal
+    from tests.agentic_critic.test_miles_terminal import args_for
+    from tests.agentic_critic.test_terminal_data import make_task
+
+    async def run_agent(agent, instruction, environment, context):
+        chat = Chat(agent._llm)
+        await agent._query_llm(chat, instruction)
+        if prior_compaction:
+            await agent._query_llm(chat, "previous" * 300)
+        await agent._query_llm(chat, "output" * 400)
+        pytest.fail("bad summary allowed another action")
+
+    async def run_trial(trial):
+        replies = [completion("inspect")]
+        if prior_compaction:
+            replies.extend([completion("<summary>First handoff</summary>"), completion("check")])
+        replies.append(completion(bad_summary))
+
+        async def decode(prompt, limit):
+            if not replies:
+                pytest.fail("malformed compaction was retried")
+            return replies.pop(0)
+
+        trial.agent._llm.session.decode = decode
+        await trial.agent.run("task", None, AgentContext())
+        assert not replies
+        assert trial.agent.trace.n_compactions == int(prior_compaction)
+        assert [c["kind"] for c in trial.agent.trace.calls] == ["action", "summary"] * (1 + prior_compaction)
+        assert trial.agent.trace.calls[-1]["summary_status"] == "format_error"
+        return SimpleNamespace(exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 1.0}))
+
+    monkeypatch.setattr(Trial, "run", run_trial)
+    monkeypatch.setattr(Terminus2, "run", run_agent)
+    task = make_task(tmp_path)
+    args = args_for(tmp_path)
+    args.terminal_agent_protocol = "terminus-2"
+    args.terminal_trials_dir = str(tmp_path / "trials")
+    result = await miles_terminal.generate(
+        SimpleNamespace(
+            args=args, evaluation=False, sample=Sample(index=0, metadata={"task_path": task.name}),
+            state=SimpleNamespace(tokenizer=Tokenizer()), sampling_params={},
+        )
+    )
+    assert len(result.samples) == 1 + prior_compaction
+    assert all(s.reward == 0 and not s.remove_sample for s in result.samples)
+    assert all(s.metadata["exit_status"] == "SummaryFormatError" for s in result.samples)
+    assert all(s.metadata["n_format_errors"] == 1 for s in result.samples)
+    assert all(s.metadata["summary_format_error"] for s in result.samples)
+    assert result.samples[-1].metadata["summary_span"] is not None
+    assert sum(sum(s.loss_mask) for s in result.samples) == result.samples[-1].metadata["generated_tokens"]
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_terminus_capped_summary_distinguishes_episode_budget(exhausted):
+    from agentic_critic.harbor_terminus import MilesTerminalLLM
+    from agentic_critic.terminal_env import EpisodeLimit
+
+    llm = MilesTerminalLLM()
+    llm.bind(Tokenizer(), None, TerminalConfig())
+    session = llm.session
+    reply = completion("<summary>partial", finish_reason="length")
+    session.trace.record([1], reply, kind="summary")
+    if exhausted:
+        session.trace.generated_tokens = session.options.max_total_tokens
+    with pytest.raises(EpisodeLimit, match="EpisodeTokenLimit" if exhausted else "SummaryFormatError"):
+        session._summary_resume(reply.text, token_limit=1000)
+    assert session.trace.n_format_errors == int(not exhausted)
+
+
 async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
-    from agentic_critic.harbor_terminus import MilesTerminus2
+    from agentic_critic.harbor_terminus import MilesTerminus2, _SUMMARY_REQUEST
 
     action_text = "<think>action reasoning</think><response><commands></commands></response>"
-    summary_text = ("private reasoning</think><response><analysis>ETL progress</analysis>"
-                    "<plan>Verify the files</plan><commands></commands></response><|im_end|>")
+    summary_text = "private reasoning</think><summary>ETL progress: x < y && y > 0\nVerify the files</summary><|im_end|>"
     used_after_summary = sum(len(completion(text).tokens) for text in (action_text, summary_text))
     budget = used_after_summary + 24_576
     config = TerminalConfig(max_context_tokens=63488, compact_threshold=12000, max_new_tokens=16384, max_total_tokens=budget)
@@ -216,7 +305,7 @@ async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
 
     async def decode(prompt, limit):
         prompts.append(tokenizer.decode(prompt))
-        summary = "Summarize progress for a fresh context" in tokenizer.decode(prompt[-1000:])
+        summary = _SUMMARY_REQUEST in prompts[-1]
         return completion(summary_text if summary else action_text)
 
     agent.bind(tokenizer=tokenizer, decode=decode, config=config)
@@ -236,15 +325,18 @@ async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
     assert all("[Harness notice, not terminal output]" not in prompt for prompt in prompts[:2])
     assert f"({used_after_summary:,} of {budget:,} generated tokens" in prompts[2]
     assert "A submission that fails the tests scores the same as running out" in prompts[2]
-    assert "ETL progress" in prompts[2] and "Verify the files" in prompts[2]
+    assert "<summary>" in prompts[1] and "</summary>" in prompts[1]
+    assert "ETL progress: x < y && y > 0" in prompts[2] and "Verify the files" in prompts[2]
+    assert "<summary>" not in prompts[2] and "Resume the original terminal XML protocol" in prompts[2]
     assert "private reasoning" not in prompts[2] and "<|im_end|>" not in prompts[2]
     visible_action = "<response><commands></commands></response>"
     assert prompts[2].count(visible_action) == 1 and "action reasoning" not in prompts[2]
     assert "o" * 4000 in prompts[2] and "o" * 4001 not in prompts[2]
     assert agent._llm.session.messages[-2]["role"] == "user"
     assert len(prompts[2]) < config.compact_threshold - 1024
-    for section in ("Modified files", "Verified commands", "Unresolved errors", "next concrete check"):
-        assert section in prompts[1]
+    assert "hand off your work to another AI agent" in prompts[1]
+    assert "Do not execute commands or submit the task." in prompts[1]
+    assert "four sections" not in prompts[1]
     critic_text = tokenizer.decode([t for s in agent.trace.critic_segments for t in s.tokens])
     assert critic_text.count(visible_action) == 2  # Two sampled actions.
     assert critic_text.count("o" * 4000) == 3  # One original 12k observation.
@@ -254,6 +346,8 @@ async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
     assert prompts[3].count("[Harness notice, not terminal output] WARNING:") == 1
     assert "[Harness notice, not terminal output] [Episode budget:" in prompts[3]
 
+    # Evaluation keeps recent turns when the summary has no usable content.
+    agent._llm.session.evaluation = True
     agent._llm.session.messages.append({"role": "user", "content": "keep this observation" * 800})
     async def empty_summary(prompt, limit):
         return completion("internal note</think><|im_end|>")
@@ -414,6 +508,7 @@ async def test_terminus_writes_final_harbor_trajectory_once(monkeypatch, tmp_pat
 
     async def two_turns(self, **kwargs):
         for turn in (2, 3):
+            self._n_episodes = turn - 1
             self._trajectory_steps.append(Step(step_id=turn, source="agent", message=f"turn {turn}"))
             self._dump_trajectory()
             assert not (tmp_path / "trajectory.json").exists()
@@ -432,7 +527,8 @@ async def test_terminus_writes_final_harbor_trajectory_once(monkeypatch, tmp_pat
         await run
     steps = json.loads((tmp_path / "trajectory.json").read_text())["steps"]
     assert [s["message"] for s in steps[1:]] == ["turn 2", "turn 3"]
-    assert (tmp_path / "easyppo-trajectory.json").exists()
+    trace = json.loads((tmp_path / "easyppo-trajectory.json").read_text())["trace"]
+    assert trace["n_turns"] == 2
 
 
 @pytest.mark.parametrize(
@@ -515,6 +611,9 @@ async def test_training_xml_rejects_before_first_action_and_after_five_unusable_
     else:
         with pytest.raises(EpisodeLimit, match="StrictOpening"):
             await turn("invalid")
+    assert (await turn(action))[0]
+    # A single malformed action mid-episode is recoverable, unlike a bad summary.
+    assert "ERROR:" in (await turn("invalid"))[2]
     for _ in range(2):
         assert (await turn(action))[0]
         for _ in range(4):

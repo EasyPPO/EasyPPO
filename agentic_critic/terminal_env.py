@@ -61,11 +61,12 @@ Here are some thoughts about why you want to perform the action.
 Note: In rare cases, if you need to reference a similar format in your command, you might have
 to proceed in two steps, first writing TRIPLEBACKTICKSBASH, then replacing them with ```bash.
 """
-_SUMMARIZE = """Summarize progress for a fresh context continuing this task. Use four separate sections:
-1. Modified files and what changed
+SUMMARY_SECTIONS = """1. Modified files and what changed
 2. Verified commands and their observed results
 3. Unresolved errors and failing output
-4. The next concrete check
+4. The next concrete check"""
+_SUMMARIZE = f"""Summarize progress for a fresh context continuing this task. Use four separate sections:
+{SUMMARY_SECTIONS}
 Do not execute a command or claim the task is complete. Return only the summary."""
 _OBSERVATION = """<returncode>{{output.returncode}}</returncode>
 <output>{{output.output}}</output>"""
@@ -178,6 +179,7 @@ class TerminalTrace:
     submission_scores: list[float] = field(default_factory=list)
     exit_status: str = "Running"
     truncated: bool = False
+    n_turns: int | None = None
 
     def _completion_topk(self, result: Completion) -> tuple[np.ndarray, np.ndarray] | None:
         ids, logps = result.topk_token_ids, result.topk_log_probs
@@ -508,12 +510,17 @@ class TerminalAgent(DefaultAgent):
     def _should_compact(self, current_size: int, reserve: int) -> bool:
         return current_size >= min(self.options.compact_threshold, self.options.max_context_tokens - reserve)
 
-    def _summary_resume(self, summary: str, *, token_limit: int) -> list[dict] | None:
+    def _summary_resume(
+        self, summary: str, *, token_limit: int, resume_instruction: str = ""
+    ) -> list[dict] | None:
         if not summary.strip():
             return None
 
         def resume(content):
-            return self.original_messages + [{"role": "user", "content": "Progress summary:\n" + content}]
+            message = "Progress summary:\n" + content
+            if resume_instruction:
+                message += "\n\n" + resume_instruction
+            return self.original_messages + [{"role": "user", "content": message}]
 
         history = self.messages[len(self.original_messages):]
         action = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), None)
