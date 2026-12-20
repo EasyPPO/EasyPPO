@@ -5,6 +5,7 @@ import runpy
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import train_async as train_async_driver
@@ -151,6 +152,28 @@ class TestApiServer:
         await with_disposer(train_async_driver.train, args)
 
         assert components.api_server_calls == []
+
+
+@pytest.mark.parametrize("colocate", [False, True])
+async def test_active_slots_release_after_training_and_due_publication_before_next_get(monkeypatch, colocate):
+    events = []
+    args = _make_args(fully_async=True, async_max_active_groups=4, colocate=colocate, num_rollout=3,
+                      update_weights_interval=2)
+    components = _install_driver_fakes(monkeypatch, args, events)
+    components.rollout_executor.release_trained_groups = AsyncMock(side_effect=lambda: events.append("release"))
+    for method in ("pause_generation", "flush_cache", "continue_generation"):
+        setattr(components.inference_controller, method, AsyncMock())
+    monkeypatch.setattr(train_async_driver, "remove_rollout_data_refs", lambda *_: events.append("remove_refs"))
+
+    await with_disposer(train_async_driver.train, args)
+
+    observed = ("prepare_rollout:", "actor_train:", "update_weights:", "release", "remove_refs")
+    assert [event for event in events if event.startswith(observed)] == [
+        "update_weights:None",
+        "prepare_rollout:0", "actor_train:0", "remove_refs", "release",
+        "prepare_rollout:1", "actor_train:1", "remove_refs", "update_weights:1", "release",
+        "prepare_rollout:2", "actor_train:2", "remove_refs", "release",
+    ]
 
 
 async def test_fatal_training_error_cancels_pending_eval(monkeypatch):

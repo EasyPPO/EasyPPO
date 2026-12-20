@@ -131,6 +131,7 @@ async def train(args, *, disposer: Disposer):
         return
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
     pending_checkpoint = None
+    active_slots = args.fully_async and args.async_max_active_groups is not None
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         # Sync the last generation
         if rollout_data_next_future is not None:
@@ -139,9 +140,9 @@ async def train(args, *, disposer: Disposer):
         has_next_rollout = rollout_id + 1 < args.num_rollout
         weight_update_due = (rollout_id + 1) % args.update_weights_interval == 0
 
-        # A fully-async producer keeps generating without a pending get(). When
-        # weights will change, defer the next drain so it uses the new version.
-        defer_next_drain = args.fully_async and has_next_rollout and weight_update_due
+        # The producer keeps generating without a pending get(). Drain after
+        # weight publication and, under the active cap, after releasing this batch.
+        defer_next_drain = args.fully_async and has_next_rollout and (weight_update_due or active_slots)
         if args.colocate:
             await inference_controller.pause_generation(mode=args.pause_generation_mode)
             await inference_controller.flush_cache()
@@ -171,6 +172,10 @@ async def train(args, *, disposer: Disposer):
         else:
             await actor_model.train(rollout_id, rollout_data_curr_ref)
         remove_rollout_data_refs(args, rollout_data_curr_ref)
+        if active_slots and not weight_update_due:
+            await rollout_executor.release_trained_groups()
+            if has_next_rollout and not args.colocate:
+                rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
         # The previous snapshot's CPU writers ran during rollout and training.
         # Finish their collectives before another save or a Volume commit/reload.
@@ -238,6 +243,8 @@ async def train(args, *, disposer: Disposer):
                 rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
                 rollout_data_next_future = None
             await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
+            if active_slots:
+                await rollout_executor.release_trained_groups()
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
         if args.colocate:

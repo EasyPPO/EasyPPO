@@ -18,6 +18,7 @@ from agentic_critic.terminus_tmux import TerminusTmuxEnvironment
 
 
 ETL_SMOKE_TASK_ID = "task_002307_b945c419"
+_MAX_SUMMARY_ATTEMPTS = 5
 _CONFIRMATION_PROMPT = "Are you sure you want to mark the task as complete?"
 _SUMMARY_REQUEST = """You are about to hand off your work to another AI agent.
 
@@ -48,11 +49,11 @@ _PROTOCOL_TAG = re.compile(
 class _TerminusSession(TerminalAgent):
     evaluation = False
 
-    async def _complete(self, messages, *, limit, kind):
+    def _completion_limit(self, prompt, limit):
         if self.trace.generated_tokens >= self.options.max_total_tokens:
             raise EpisodeLimit("EpisodeTokenLimit")
         try:
-            return await super()._complete(messages, limit=limit, kind=kind)
+            return super()._completion_limit(prompt, limit)
         except EpisodeLimit as exc:
             if str(exc) == "ContextOrTokenLimit":
                 raise ContextLengthExceededError("No context left for a completion") from exc
@@ -61,17 +62,41 @@ class _TerminusSession(TerminalAgent):
     def _summary_request(self):
         return self.messages + [{"role": "user", "content": _SUMMARY_REQUEST}]
 
-    def _summary_resume(self, summary: str, *, token_limit: int) -> list[dict] | None:
-        call = self.trace.calls[-1]
-        if call["finish_reason"] == "length" and self.trace.generated_tokens >= self.options.max_total_tokens:
-            raise EpisodeLimit("EpisodeTokenLimit")
+    async def _generate_summary_resume(self, request, *, token_limit):
+        prompt = self._prompt(request, kind="summary")
+        limit = self._completion_limit(prompt, self.options.summary_tokens)
+        # Only the retained completion belongs to the trajectory. Every retry
+        # sees the same sampled prefix and the same remaining token budget.
+        for attempt in range(1, _MAX_SUMMARY_ATTEMPTS + 1):
+            result = await self._decode_completion(prompt, limit)
+            exhausted = (
+                result.finish_reason == "length"
+                and self.trace.generated_tokens + len(result.tokens) >= self.options.max_total_tokens
+            )
+            if exhausted or not result.tokens or self._summary_body(result.text, result.finish_reason):
+                break
+        self._record_completion(request, prompt, result, kind="summary")
+        self.trace.calls[-1]["summary_attempts"] = attempt
+        if result.finish_reason == "length":
+            self.trace.truncated_turns += 1
+        return self._summary_resume(result.text, token_limit=token_limit)
 
+    @staticmethod
+    def _summary_body(summary: str, finish_reason: str) -> str | None:
         # SGLang may include Qwen reasoning and EOS. Keep shell operators in the body verbatim.
         text = summary.partition("<|im_end|>")[0].partition("<|endoftext|>")[0]
         visible = text.split("</think>", 1)[-1].strip()
         match = re.fullmatch(r"<summary>(.*?)</summary>", visible, re.DOTALL)
         body = match[1].strip() if match else ""
-        if call["finish_reason"] == "length" or not body or _PROTOCOL_TAG.search(body):
+        return body if finish_reason != "length" and body and not _PROTOCOL_TAG.search(body) else None
+
+    def _summary_resume(self, summary: str, *, token_limit: int) -> list[dict] | None:
+        call = self.trace.calls[-1]
+        if call["finish_reason"] == "length" and self.trace.generated_tokens >= self.options.max_total_tokens:
+            raise EpisodeLimit("EpisodeTokenLimit")
+
+        body = self._summary_body(summary, call["finish_reason"])
+        if body is None:
             self.trace.n_format_errors += 1
             call["summary_status"] = "format_error"
             if not self.evaluation:

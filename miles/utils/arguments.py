@@ -76,6 +76,20 @@ def resolve_rollout_function_paths(args) -> tuple[str, str]:
     return rollout_path, eval_path
 
 
+def resolve_async_initial_active_groups(args) -> int | None:
+    maximum = getattr(args, "async_max_active_groups", None)
+    initial = getattr(args, "async_initial_active_groups", None)
+    if maximum is None:
+        if initial is not None:
+            raise ValueError("--async-initial-active-groups requires --async-max-active-groups")
+        return None
+    if initial is None:
+        initial = maximum
+    if not args.rollout_batch_size <= initial <= maximum:
+        raise ValueError("Expected --rollout-batch-size <= --async-initial-active-groups <= --async-max-active-groups")
+    return initial
+
+
 def driver_owns_generation_pause(args) -> bool:
     return args.fully_async and args.colocate
 
@@ -963,6 +977,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "keeps the legacy bound of one training batch worth of trajectories "
                     "(rollout_batch_size groups, i.e. rollout_batch_size * n_samples_per_prompt)."
                 ),
+            )
+            parser.add_argument(
+                "--async-max-active-groups", type=int, default=None,
+                help="Maximum prompt groups across retries, generation, the finished buffer and training.",
+            )
+            parser.add_argument(
+                "--async-initial-active-groups", type=int, default=None,
+                help="Cold-start admission limit. Defaults to --async-max-active-groups and grows on each drain.",
             )
             parser.add_argument(
                 "--async-data-buffer-capacity-factor",
@@ -4163,6 +4185,7 @@ def miles_validate_args(args):
             f"so one group already puts n_samples_per_prompt trajectories in flight"
         )
 
+    args.async_initial_active_groups = resolve_async_initial_active_groups(args)
     _resolve_rollout_functions(args)
 
     if args.namespaced_radix_cache is None:

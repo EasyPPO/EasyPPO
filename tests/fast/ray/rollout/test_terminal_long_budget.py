@@ -213,7 +213,7 @@ async def test_terminus_rollout_budget_notices(monkeypatch, tmp_path, evaluation
     "<summary>ok</summary> extra",
 ])
 @pytest.mark.parametrize("prior_compaction", [False, True])
-async def test_terminus_invalid_summary_zeroes_training_episode_without_retry(
+async def test_terminus_invalid_summary_zeroes_training_episode_after_five_attempts(
     monkeypatch, tmp_path, bad_summary, prior_compaction
 ):
     from harbor.agents.terminus_2.terminus_2 import Terminus2
@@ -237,11 +237,12 @@ async def test_terminus_invalid_summary_zeroes_training_episode_without_retry(
         replies = [completion("inspect")]
         if prior_compaction:
             replies.extend([completion("<summary>First handoff</summary>"), completion("check")])
+        replies.extend(completion(f"discarded {i}") for i in range(4))
         replies.append(completion(bad_summary))
 
         async def decode(prompt, limit):
             if not replies:
-                pytest.fail("malformed compaction was retried")
+                pytest.fail("Terminus exceeded the five-attempt limit")
             return replies.pop(0)
 
         trial.agent._llm.session.decode = decode
@@ -250,6 +251,10 @@ async def test_terminus_invalid_summary_zeroes_training_episode_without_retry(
         assert trial.agent.trace.n_compactions == int(prior_compaction)
         assert [c["kind"] for c in trial.agent.trace.calls] == ["action", "summary"] * (1 + prior_compaction)
         assert trial.agent.trace.calls[-1]["summary_status"] == "format_error"
+        assert trial.agent.trace.calls[-1]["summary_attempts"] == 5
+        assert trial.agent.trace.critic_memory_exact
+        for segment in trial.agent.trace.segments:
+            assert "discarded" not in Tokenizer().decode(segment.tokens)
         return SimpleNamespace(exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 1.0}))
 
     monkeypatch.setattr(Trial, "run", run_trial)
@@ -271,6 +276,117 @@ async def test_terminus_invalid_summary_zeroes_training_episode_without_retry(
     assert all(s.metadata["summary_format_error"] for s in result.samples)
     assert result.samples[-1].metadata["summary_span"] is not None
     assert sum(sum(s.loss_mask) for s in result.samples) == result.samples[-1].metadata["generated_tokens"]
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+@pytest.mark.parametrize("failed_attempts", [1, 2, 3, 4])
+async def test_summary_regenerates_in_place_and_completes_episode(monkeypatch, tmp_path, evaluation, failed_attempts):
+    from dataclasses import replace
+
+    import numpy as np
+    from harbor.agents.terminus_2.terminus_2 import Terminus2
+    from harbor.llms.chat import Chat
+    from harbor.models.agent.context import AgentContext
+    from harbor.trial.trial import Trial
+
+    from agentic_critic import miles_terminal
+    from agentic_critic.harbor_terminus import _SUMMARY_REQUEST
+    from tests.agentic_critic.test_miles_terminal import args_for
+    from tests.agentic_critic.test_terminal_data import make_task
+
+    async def run_agent(agent, instruction, environment, context):
+        chat = Chat(agent._llm)
+        await agent._query_llm(chat, instruction)
+        await agent._query_llm(chat, "observation" * 220)
+        agent._confirmed_complete = True
+
+    async def run_trial(trial):
+        session = trial.agent._llm.session
+        attempts = []
+        prefix = None
+        valid = completion("<summary>Valid handoff</summary>")
+
+        async def decode(prompt, limit):
+            nonlocal prefix
+            if _SUMMARY_REQUEST in Tokenizer().decode(prompt):
+                if not attempts:
+                    prefix = session._completed_prefix
+                assert session._completed_prefix is prefix
+                assert len(session.trace.calls) == 1
+                attempts.append((list(prompt), limit))
+                if len(attempts) <= failed_attempts:
+                    reply = completion("discarded output", finish_reason="length")
+                else:
+                    reply = valid
+            else:
+                reply = completion("act")
+            ids = np.array(reply.tokens, dtype=np.int32)[:, None]
+            return replace(reply, topk_token_ids=ids, topk_log_probs=np.zeros_like(ids, dtype=np.float32))
+
+        session.decode = decode
+        await trial.agent.run("task", None, AgentContext())
+        trace = session.trace
+        assert attempts == [attempts[0]] * (failed_attempts + 1)
+        assert [c["kind"] for c in trace.calls] == ["action", "summary", "action"]
+        assert trace.calls[1]["summary_attempts"] == failed_attempts + 1
+        assert "summary_status" not in trace.calls[1]
+        assert trace.truncated_turns == trace.n_format_errors == 0
+        assert trace.critic_memory_exact
+        assert trace.generated_tokens == 2 * len(completion("act").tokens) + len(valid.tokens)
+        for segment in trace.segments + trace.critic_segments:
+            assert "discarded output" not in Tokenizer().decode(segment.tokens)
+        for fields in trace.sample_fields():
+            for name in ("rollout_topk_token_ids", "rollout_topk_log_probs", "rollout_log_probs"):
+                assert len(fields[name]) == len(fields["loss_mask"])
+        return SimpleNamespace(exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 1.0}))
+
+    monkeypatch.setattr(Trial, "run", run_trial)
+    monkeypatch.setattr(Terminus2, "run", run_agent)
+    task = make_task(tmp_path)
+    args = args_for(tmp_path)
+    args.terminal_agent_protocol = "terminus-2"
+    args.terminal_trials_dir = str(tmp_path / "trials")
+    result = await miles_terminal.generate(SimpleNamespace(
+        args=args, evaluation=evaluation, sample=Sample(index=0, metadata={"task_path": task.name}),
+        state=SimpleNamespace(tokenizer=Tokenizer()), sampling_params={},
+    ))
+    assert all(s.metadata["exit_status"] == "Submitted" and s.reward == 1 for s in result.samples)
+    assert all(not s.metadata["summary_format_error"] for s in result.samples)
+    assert sum(sum(s.loss_mask) for s in result.samples) == result.samples[0].metadata["generated_tokens"]
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+@pytest.mark.parametrize("stop", ["episode", "empty_length", "no_context"])
+async def test_summary_terminal_limits_do_not_retry(evaluation, stop):
+    from harbor.llms.base import ContextLengthExceededError
+    from agentic_critic.harbor_terminus import MilesTerminalLLM
+    from agentic_critic.terminal_env import EpisodeLimit
+
+    calls = []
+
+    async def decode(prompt, limit):
+        calls.append(limit)
+        tokens = [65] * limit if stop == "episode" else []
+        return Completion(tokens, [-0.5] * len(tokens), "A" * len(tokens), "length")
+
+    llm = MilesTerminalLLM()
+    llm.bind(Tokenizer(), decode, TerminalConfig(max_total_tokens=17))
+    session = llm.session
+    session.evaluation = evaluation
+    content = "x" * session.options.max_context_tokens if stop == "no_context" else "x"
+    session.messages = [{"role": "user", "content": content}]
+    if stop == "episode":
+        with pytest.raises(EpisodeLimit, match="EpisodeTokenLimit"):
+            await session._generate_summary_resume(session._summary_request(), token_limit=1000)
+        assert calls == [17]
+        assert session.trace.calls[-1]["summary_attempts"] == 1
+        assert session.trace.generated_tokens == sum(session.trace.segments[0].loss_mask) == 17
+    else:
+        with pytest.raises(ContextLengthExceededError):
+            await session._generate_summary_resume(session._summary_request(), token_limit=1000)
+        assert calls == ([] if stop == "no_context" else [17])
+        assert not session.trace.calls
+    assert session.trace.n_format_errors == 0
 
 
 @pytest.mark.parametrize("exhausted", [False, True])
@@ -349,12 +465,19 @@ async def test_terminus_summary_keeps_exact_critic_memory_at_12k(tmp_path):
     # Evaluation keeps recent turns when the summary has no usable content.
     agent._llm.session.evaluation = True
     agent._llm.session.messages.append({"role": "user", "content": "keep this observation" * 800})
+    failed_prompts = []
     async def empty_summary(prompt, limit):
+        failed_prompts.append((list(prompt), limit))
         return completion("internal note</think><|im_end|>")
     agent._llm.session.decode = empty_summary
     await agent._llm.session._compact()
     session = agent._llm.session
     assert agent.trace.n_compactions == 2
+    assert failed_prompts == [failed_prompts[0]] * 5
+    assert agent.trace.calls[-1]["summary_attempts"] == 5
+    assert agent.trace.calls[-1]["summary_status"] == "format_error"
+    assert agent.trace.n_format_errors == 1
+    assert sum(sum(s.loss_mask) for s in agent.trace.segments) == agent.trace.generated_tokens
     assert session.messages[-1]["content"] == "keep this observation" * 800
     assert any(message["role"] == "assistant" for message in session.messages)
     assert agent.trace.critic_memory_exact
@@ -612,7 +735,7 @@ async def test_training_xml_rejects_before_first_action_and_after_five_unusable_
         with pytest.raises(EpisodeLimit, match="StrictOpening"):
             await turn("invalid")
     assert (await turn(action))[0]
-    # A single malformed action mid-episode is recoverable, unlike a bad summary.
+    # A single malformed action mid-episode is recoverable.
     assert "ERROR:" in (await turn("invalid"))[2]
     for _ in range(2):
         assert (await turn(action))[0]

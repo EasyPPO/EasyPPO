@@ -97,6 +97,7 @@ class DataBufferConstructorInput:
     unused_handler_fn: Callable[
         [list[Sample], UnusedReason], None
     ]  # --async-unused-samples-handler, applied to unused groups
+    on_buffer_change: Callable[[], None] = lambda: None
 
 
 @dataclass
@@ -133,6 +134,10 @@ class DataBuffer(ABC):
     @abstractmethod
     def get_metrics(self, trainer_model_id: str | None = None) -> dict[str, float]:
         """Report the metrics of one policy since its previous call (its window counters reset here)."""
+
+    def buffered_group_count(self) -> int:
+        """Required when full-pipeline active-group budgeting is enabled."""
+        raise NotImplementedError(f"{type(self).__name__} must implement buffered_group_count() for active slots")
 
     def state_dict(self) -> Any:
         raise NotImplementedError(f"{type(self).__name__} must implement state_dict() for checkpointing")
@@ -207,6 +212,7 @@ class DefaultDataBuffer(DataBuffer):
             f"one get asks for, so --async-data-buffer-capacity-factor must be at least 1.0"
         )
 
+        self._on_buffer_change = input.on_buffer_change
         self._unused_handler_fn = input.unused_handler_fn
         self._dynamic_filter = load_function(args.dynamic_sampling_filter_path)
         self._cond = asyncio.Condition()
@@ -229,8 +235,12 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
 
+    def buffered_group_count(self) -> int:
+        return len(self._buffer)
+
     async def put(self, input: DataBufferInput) -> bool:
         if not self._keep_fitting_critic_draws(input) or not self._preput_filter(input) or not self._enough_draws(input):
+            self._on_buffer_change()
             return False
 
         async with self._cond:
@@ -390,6 +400,7 @@ class DefaultDataBuffer(DataBuffer):
                         taken = None
                     else:
                         del self._buffer[:num_groups]
+                    self._on_buffer_change()
                     self._cond.notify_all()
                     continue
                 if (remaining := deadline - time.monotonic()) <= 0:
@@ -454,6 +465,7 @@ class DefaultDataBuffer(DataBuffer):
                         remaining -= len(entry.group)
                 entries = self._buffer[:count]
                 del self._buffer[:count]
+            self._on_buffer_change()
             self._cond.notify_all()  # wake producers blocked on a full buffer
             for entry in entries:
                 version_stats = group_weight_version_stats(entry.group)
@@ -491,6 +503,7 @@ class DefaultDataBuffer(DataBuffer):
 
         if dropped:
             self._buffer = kept
+            self._on_buffer_change()
             self._cond.notify_all()
 
     def _record_selected_version_stats(
@@ -673,6 +686,9 @@ class DefaultMultiDataBuffer(DataBuffer):
 
     def load_state_dict(self, state: Any) -> None:
         logger.warning(MULTI_POLICY_CHECKPOINT_UNSUPPORTED)
+
+    def buffered_group_count(self) -> int:
+        return sum(inner.buffered_group_count() for inner in self._inners.values())
 
     def _inner_of(self, trainer_model_id: str | None) -> DataBuffer:
         assert trainer_model_id in self._inners, (

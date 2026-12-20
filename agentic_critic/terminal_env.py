@@ -411,8 +411,15 @@ class TerminalAgent(DefaultAgent):
     def _record_completion(self, messages: list[dict], prompt: list[int], result: Completion, *, kind: str):
         self.trace.record(prompt, result, kind=kind)
 
-    async def _complete(self, messages: list[dict], *, limit: int, kind: str) -> Completion:
-        prompt = self._prompt(messages, kind=kind)
+    async def _decode_completion(self, prompt: list[int], limit: int) -> Completion:
+        result = await self.decode(prompt, limit)
+        if len(result.tokens) > limit:
+            raise ValueError("Decoder exceeded the requested token limit")
+        if result.finish_reason not in ("stop", "length"):
+            raise RuntimeError(f"Decoder stopped unexpectedly: {result.finish_reason}")
+        return result
+
+    def _completion_limit(self, prompt: list[int], limit: int) -> int:
         limit = min(
             limit,
             self.options.max_context_tokens - len(prompt),
@@ -420,11 +427,11 @@ class TerminalAgent(DefaultAgent):
         )
         if limit <= 0:
             raise EpisodeLimit("ContextOrTokenLimit")
-        result = await self.decode(prompt, limit)
-        if len(result.tokens) > limit:
-            raise ValueError("Decoder exceeded the requested token limit")
-        if result.finish_reason not in ("stop", "length"):
-            raise RuntimeError(f"Decoder stopped unexpectedly: {result.finish_reason}")
+        return limit
+
+    async def _complete(self, messages: list[dict], *, limit: int, kind: str) -> Completion:
+        prompt = self._prompt(messages, kind=kind)
+        result = await self._decode_completion(prompt, self._completion_limit(prompt, limit))
         self._record_completion(messages, prompt, result, kind=kind)
         if result.finish_reason == "length":
             self.trace.truncated_turns += 1
@@ -445,9 +452,10 @@ class TerminalAgent(DefaultAgent):
             return
         replacement = None
         if self.options.compaction == "summary":
-            summary = await self._complete(request, limit=self.options.summary_tokens, kind="summary")
             trigger = min(self.options.compact_threshold, self.options.max_context_tokens - reserve)
-            replacement = self._summary_resume(summary.text, token_limit=min(current_size, max(1, trigger - 1024)))
+            replacement = await self._generate_summary_resume(
+                request, token_limit=min(current_size, max(1, trigger - 1024))
+            )
         if replacement is None:
             # Retain whole assistant/observation turns, never a dangling tool result.
             start = len(self.original_messages)
@@ -506,6 +514,10 @@ class TerminalAgent(DefaultAgent):
 
     def _summary_request(self) -> list[dict]:
         return self.messages + [{"role": "user", "content": _SUMMARIZE}]
+
+    async def _generate_summary_resume(self, request: list[dict], *, token_limit: int) -> list[dict] | None:
+        summary = await self._complete(request, limit=self.options.summary_tokens, kind="summary")
+        return self._summary_resume(summary.text, token_limit=token_limit)
 
     def _should_compact(self, current_size: int, reserve: int) -> bool:
         return current_size >= min(self.options.compact_threshold, self.options.max_context_tokens - reserve)

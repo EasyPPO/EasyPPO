@@ -7,10 +7,13 @@ from typing import Any
 import pytest
 import torch
 from tests.fast.fixtures.args_fixtures import parser_defaults
-from tests.fast.rollout.test_fully_async_rollout import FakeDataSource, make_args, make_fn, make_group, train_input
+from tests.fast.rollout.test_fully_async_rollout import (
+    FakeDataSource, _GatedGenerate, _settle, make_args, make_fn, make_group, train_input,
+)
 
 from miles.backends.training_utils.model_companion import ModelCompanion, ModelCompanionSampleConsumptionUtils
 from miles.backends.training_utils.types import TrainStepOutcome
+from miles.ray.rollout.rollout_executor import RolloutExecutor
 from miles.rollout.base_types import RolloutFnTrainInput
 from miles.rollout.fully_async_data_buffer import DataBufferInput, UnusedReason
 from miles.rollout.fully_async_rollout import _RunningTask
@@ -298,10 +301,180 @@ async def test_restore_checkpoint_without_next_submit_seq(monkeypatch, tmp_path:
     legacy = SimpleNamespace(retry_buffer=[], running=[], output=[DataBufferInput(buffered, buffered)])
     save_simple_checkpoint(directory=tmp_path, data=legacy)
 
-    args = _checkpoint_args(tmp_path, async_data_buffer_selection="submit_fifo")
+    args = _checkpoint_args(tmp_path, async_data_buffer_selection="submit_fifo",
+                            async_initial_active_groups=2, async_max_active_groups=4)
     restored = make_fn(monkeypatch, args, FakeDataSource(scripted=[make_group(4)]))
     restored.load(tmp_path)
+    assert restored._effective_active_groups == 2 and restored._active_group_count() == 1
     await restored._output.put(await restored._submit_one_group())
     entries = await asyncio.wait_for(restored._output.get(num_groups=2), timeout=2)
     assert [entry.prompt_group[0].group_index for entry in entries] == [7, 4]
     assert [[p.submit_seq for p in entry.prompt_group] for entry in entries] == [[-1, -1], [0, 0]]
+
+
+@pytest.mark.parametrize("initial,maximum", [(1, None), (None, 1), (1, 3), (4, 3)])
+def test_active_group_limits_must_admit_one_batch(monkeypatch, initial, maximum):
+    args = make_args(rollout_batch_size=2, async_initial_active_groups=initial, async_max_active_groups=maximum)
+    with pytest.raises(ValueError, match="--async-.*active-groups"):
+        make_fn(monkeypatch, args, FakeDataSource())
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("granularity", ["group", "sample"])
+async def test_release_wakes_slot_limited_producer(monkeypatch, pending, granularity):
+    source, generate = FakeDataSource(), _GatedGenerate()
+    args = make_args(rollout_batch_size=1, async_max_active_groups=2, async_max_concurrent_samples=8,
+                     rollout_submission_granularity=granularity)
+    fn = make_fn(monkeypatch, args, source, generate=generate)
+    step = asyncio.create_task(fn(train_input(rollout_id=0)))
+    try:
+        await _settle()
+        assert len(generate.gates) == 2
+        generate.release(0)
+        if not pending:
+            generate.release(1)
+        output = await asyncio.wait_for(step, timeout=2)
+        await _settle()
+        assert output.metrics["rollout/fully_async/in_training_groups"] == 1
+        assert fn._effective_active_groups == fn._active_group_count() == 2
+        assert len(fn._running_tasks) == int(pending)
+        assert fn._output.buffered_group_count() == int(not pending)
+        assert source.num_get_calls == 2
+        fn.release_trained_groups()
+        await _settle()
+        assert len(generate.gates) == 3
+        assert fn._active_group_count() == 2
+        assert fn.in_training_groups == 0
+    finally:
+        generate.release_all()
+        await fn.dispose()
+
+
+async def test_active_limit_grows_only_on_drained_batches(monkeypatch):
+    source = FakeDataSource()
+    args = make_args(rollout_batch_size=2, async_initial_active_groups=2, async_max_active_groups=5,
+                     async_max_concurrent_samples=20, rollout_submission_granularity="group")
+    fn = make_fn(monkeypatch, args, source)
+    fn._worker = asyncio.create_task(fn._worker_loop())
+    try:
+        await _settle()
+        assert source.num_get_calls == fn._active_group_count() == fn._effective_active_groups == 2
+        for step, expected in enumerate([4, 5, 5]):
+            before_drain = fn._active_group_count()
+            output = await asyncio.wait_for(fn(train_input(rollout_id=step)), timeout=2)
+            assert output.metrics["rollout/fully_async/effective_active_groups"] == expected
+            assert output.metrics["rollout/fully_async/max_active_groups"] == 5
+            assert output.metrics["rollout/fully_async/in_flight_groups"] == 0
+            assert output.metrics["rollout/fully_async/in_training_groups"] == 2
+            assert output.metrics["rollout/fully_async/active_groups"] == before_drain
+            await _settle()
+            assert fn._active_group_count() == expected
+            assert fn._output.buffered_group_count() == expected - 2
+            fn.release_trained_groups()
+            await _settle()
+    finally:
+        await fn.dispose()
+
+
+@pytest.mark.parametrize("handler", ["retry", "drop"])
+async def test_stale_drop_unblocks_a_waiting_drain_at_initial_cap(monkeypatch, handler):
+    args = make_args(rollout_batch_size=1, async_initial_active_groups=1, async_max_active_groups=4,
+                     max_weight_staleness=0, async_unused_samples_handler=handler)
+    source, generate = FakeDataSource(), _GatedGenerate()
+    fn = make_fn(monkeypatch, args, source, generate=generate)
+    stale = make_group(1, weight_versions=["0"])
+    await fn._output.put(DataBufferInput(stale, stale))
+    fn._worker = asyncio.create_task(fn._worker_loop())
+    try:
+        await _settle()
+        assert source.num_get_calls == 0 and not fn._running_tasks
+        step = asyncio.create_task(fn(train_input(rollout_id=0, weight_version=1)))
+        await _settle()
+        assert not step.done()
+        assert len(generate.gates) == fn._effective_active_groups == fn._active_group_count() == 1
+        assert source.num_get_calls == int(handler == "drop")
+        for sample in fn._running_tasks[0].prompt_group:
+            sample.reward = 1
+        generate.release(0)
+        await asyncio.wait_for(step, timeout=2)
+        assert fn._effective_active_groups == 2
+    finally:
+        generate.release_all()
+        await fn.dispose()
+
+
+async def test_rejected_finished_group_is_replaced_without_growing_the_limit(monkeypatch):
+    args = make_args(rollout_batch_size=1, async_initial_active_groups=1, async_max_active_groups=3)
+    source = FakeDataSource(scripted=[make_group(1, reward=None), make_group(2)])
+    generate = _GatedGenerate()
+    fn = make_fn(monkeypatch, args, source, generate=generate)
+    fn._worker = asyncio.create_task(fn._worker_loop())
+    try:
+        await _settle()
+        generate.release(0)
+        await _settle()
+        assert source.num_get_calls == 2 and len(generate.gates) == 2
+        assert fn._effective_active_groups == fn._active_group_count() == 1
+        assert fn._output.buffered_group_count() == fn.in_training_groups == 0
+        generate.release(1)
+        batch = await asyncio.wait_for(fn(train_input(rollout_id=0)), timeout=2)
+        assert batch.samples[0][0].group_index == 2
+        assert fn._effective_active_groups == 2
+    finally:
+        generate.release_all()
+        await fn.dispose()
+
+
+@pytest.mark.parametrize("saved,expected", [(None, 2), (1, 2), (3, 3), (8, 4)])
+async def test_checkpoint_restores_ramp_and_only_live_slots(monkeypatch, tmp_path, saved, expected):
+    source, generate = FakeDataSource(), _GatedGenerate()
+    args = _checkpoint_args(tmp_path, async_initial_active_groups=2, async_max_active_groups=4)
+    fn = make_fn(monkeypatch, args, source)
+    fn._effective_active_groups = saved
+    fn._in_training_groups = 1
+    fn._retry_buffer.append(make_group(1))
+    fn._running_tasks.append(_RunningTask(make_group(2), asyncio.Future()))
+    buffered = make_group(3)
+    await fn._output.put(DataBufferInput(buffered, buffered))
+    fn.save(tmp_path)
+    assert fn.snapshot_for_background_save().effective_active_groups == saved
+
+    restored = make_fn(monkeypatch, args, source, generate=generate)
+    restored.load(tmp_path)
+    assert restored._effective_active_groups == expected
+    assert restored.in_training_groups == 0
+    restored.release_trained_groups()  # A replayed snapshot bypassed the live drain.
+    assert restored.in_training_groups == 0
+    assert restored._active_group_count() == 3
+    assert [g[0].group_index for g in restored._retry_buffer] == [1, 2]
+    restored._worker = asyncio.create_task(restored._worker_loop())
+    try:
+        await _settle()
+        assert [r.prompt_group[0].group_index for r in restored._running_tasks] == [1]
+        assert len(restored._retry_buffer) == 1
+        assert restored._active_group_count() == 3 and source.num_get_calls == 0
+    finally:
+        generate.release_all()
+        await restored.dispose()
+
+
+async def test_executor_releases_actual_group_count_for_partial_batch(monkeypatch):
+    args = make_args(rollout_batch_size=1, async_initial_active_groups=2, async_max_active_groups=4)
+    fn = make_fn(monkeypatch, args, FakeDataSource())
+    for gid in (1, 2):
+        group = make_group(gid)[:1]
+        await fn._output.put(DataBufferInput(group, group, partial=True))
+    fn._worker = asyncio.create_task(asyncio.Event().wait())
+    executor = RolloutExecutor.__new__(RolloutExecutor)
+    executor.generate_rollout = fn
+    try:
+        await asyncio.wait_for(fn(train_input(rollout_id=0)), timeout=2)
+        assert fn.in_training_groups == 2 and fn._effective_active_groups == 4
+        fn.release_trained_groups(0)
+        assert fn.in_training_groups == 2
+        await executor.release_trained_groups()
+        assert fn._active_group_count() == 0
+        await executor.release_trained_groups()  # A prefetched snapshot on resume has no live charge.
+        assert fn.in_training_groups == 0
+    finally:
+        await fn.dispose()

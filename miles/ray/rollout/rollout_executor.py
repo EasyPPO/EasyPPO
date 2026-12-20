@@ -178,6 +178,14 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     # -------------------------- data generation -----------------------------
 
+    async def release_trained_groups(self, count: int | None = None) -> None:
+        if self.generate_rollout is not None:
+            # With active slots the driver drains one batch at a time. A batch
+            # assembled from partial groups can hold more than rollout_batch_size.
+            if count is None:
+                count = self.generate_rollout.in_training_groups
+            self.generate_rollout.release_trained_groups(count)
+
     @event_logger_context(lambda _self, rollout_id, trainer_model_id=None: dict(rollout_id=rollout_id))
     async def get(self, rollout_id: int, trainer_model_id: str | None = None) -> RolloutDataPack:
         self.last_get_rollout_id_of_model_id[trainer_model_id] = rollout_id

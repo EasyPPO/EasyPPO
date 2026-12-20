@@ -755,7 +755,7 @@ for critic packs and the chronological history limit.
 
 | Setting | Default |
 |---|---|
-| Async rollout | 32 prompts × 12 trajectories per batch. The finished-group buffer holds six batches (192 groups). Each training rollout engine serves up to 512 requests. HTTP POST actors are pinned per live Ray node, including CPU sandbox nodes (disable with `--no-use-distributed-post`). Weight publication uses `in_place`. Each training prompt group shares its own radix cache namespace. Maximum weight staleness is 5 updates. |
+| Async rollout | 32 prompts × 12 trajectories per batch. The finished-group buffer holds five batches (`--async-data-buffer-capacity-factor 5`). Admission covers retries, generation, finished groups and training. It starts at 64 groups (`--async-initial-active-groups`) and grows by each drained batch’s group count up to 160 (`--async-max-active-groups`). Training releases those slots after weight publication, or after training when no update is due. Each training rollout engine serves up to 512 requests. HTTP POST actors are pinned per live Ray node, including CPU sandbox nodes (disable with `--no-use-distributed-post`). Weight publication uses `in_place`. Each training prompt group shares its own radix cache namespace. Maximum weight staleness is 5 updates. |
 | Generation | Terminus-2 XML, up to 250 turns, 32,768 context tokens, up to 8,192 new tokens per action. Incremental tmux observations collapse repeated command and heredoc echo, keeping the closing line and any pending input visible. The episode budget is 102,400 generated tokens including summaries. Training warns when the remaining budget reaches or falls below 24,576 and 8,192 tokens. Other turns after the first warning show a one-line status. Evaluation omits budget notices. |
 | Compaction | At 24,576 context tokens, request a plain-text handoff covering key findings, modified files, commands and results, unresolved issues and next steps. Allow up to 6,144 new tokens including thinking. Resume with the original task, visible summary and, when available, the tails of the last visible action and observation (up to 2,000 and 4,000 characters, shortened to fit). See the summary format and failure handling below. Completion confirmations skip budget notices and defer compaction if at least 1,024 context tokens remain for the reply. |
 | Updates | 150 batches, first 30 critic-only. Eight critic updates of 48 trajectories each for a full batch (LR 5e-6, value clip 0.2, value loss coefficient 0.5). One actor update per subsequent batch (LR 2e-6, no warmup). |
@@ -771,22 +771,22 @@ harness checks the wrapper and rejects nested terminal protocol tags, extra
 text outside the block and truncated summaries. The content is not graded.
 Only the body goes into the new actor context, followed by
 available action and observation tails and a reminder to resume XML actions.
-Each compaction makes one summary attempt. In training, a malformed summary
-immediately ends the episode with `SummaryFormatError`. All segments receive
-zero reward, including segments before an earlier successful compaction.
-The failed summary tokens remain in the training loss. Regular terminal
-actions keep their existing XML recovery rules. Evaluation falls back
-to recent turns and retains verifier scoring. Exhausting the episode token
-budget during generation takes precedence over a summary length error.
+Training and evaluation allow up to five attempts per compaction, all from
+the same prompt. The trajectory retains only the first valid summary or the
+last failed attempt and records the attempt count. After five format failures,
+training ends with `SummaryFormatError` and zero reward for every segment.
+Evaluation keeps recent turns and retains verifier scoring. A length stop
+at the episode token budget ends the episode immediately.
 W&B reports `summary_format_error/{count,ratio}` under `rollout/` and
-`eval/tb21/` for episodes with at least one bad summary. The denominator
+`eval/tb21/` for episodes that exhausted the summary attempts at least once. The denominator
 includes all episodes reporting this flag, even if no compaction occurred.
 
 Both critic modes drop draws whose complete chronological history exceeds the
 critic token budget, including on resume. Modal and Docker retry transient sandbox
 startup failures once. Training discards draws with trial infrastructure
-failures. Among completed groups with at least 6 surviving draws each, the
-collector selects the 32 submitted earliest (`--async-data-buffer-selection submit_fifo`).
+failures. After filtering out stale groups, the collector samples 32 completed
+groups uniformly at random without replacement from those with at least 6
+surviving draws each (`--async-data-buffer-selection random`).
 Each optimizer step uses its actual trajectory count. The critic uses fewer steps if eight would leave a
 data-parallel rank empty. A batch
 smaller than the DP rank count is skipped. Each rank must fit the same number

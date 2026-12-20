@@ -41,15 +41,13 @@ class SampleBackfillSubmission:
         self._sample_done.set()
 
     def has_capacity(self, *, pending_groups: int, group_budget: int) -> bool:
-        """A False return arms the sample wakeup: only later completions wake ``wait_for_progress``."""
+        """Only completions after this capacity check should wake the next wait."""
         if pending_groups == 0 and self.samples_in_flight:
             # a group returned without spawning its sample tasks, or a stub skipped the callback
             logger.warning(f"samples_in_flight={self.samples_in_flight} with no pending groups; resetting to 0")
             self.samples_in_flight = 0
-        if self.samples_in_flight + self.group_size <= group_budget * self.group_size:
-            return True
         self._sample_done.clear()
-        return False
+        return self.samples_in_flight + self.group_size <= group_budget * self.group_size
 
     def on_submit(self, groups: list[list[Sample]]) -> None:
         self.samples_in_flight += sum(len(group) for group in groups)

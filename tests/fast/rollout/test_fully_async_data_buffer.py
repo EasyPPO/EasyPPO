@@ -125,9 +125,12 @@ class TestPerPolicyMetrics:
 
         await buffer.put(DataBufferInput(prompt_group=group, group=group))
 
+        assert buffer.buffered_group_count() == 2
         assert buffer.get_metrics("solver")["rollout/raw_reward_unfiltered"] == 1.0
         assert buffer.get_metrics("verifier")["rollout/raw_reward_unfiltered"] == 3.0
         assert "rollout/raw_reward_unfiltered" not in buffer.get_metrics("verifier")
+        await buffer.get(trainer_model_id="solver", num_groups=1)
+        assert buffer.buffered_group_count() == 1
 
 
 # ================================ test setup ================================
@@ -381,6 +384,29 @@ class TestBatchedGet:
 
 
 class TestCapacity:
+    @pytest.mark.parametrize("rejection", ["aborted", "overlength", "min_draws"])
+    async def test_buffer_change_notifies_admission_on_rejection_and_drain(self, rejection):
+        changed = asyncio.Event()
+        args = _make_single_policy_args(
+            async_min_group_draws=2, critic_context_mode="full_detach", critic_max_tokens_per_gpu=10
+        )
+        buffer = DefaultDataBuffer(DataBufferConstructorInput(args, _ignore_group, changed.set))
+        group = _make_finished_group(1)
+        if rejection == "min_draws":
+            group = group[:1]
+        elif rejection == "overlength":
+            for sample in group:
+                sample.critic_segments = [{"tokens": range(11)}]
+        else:
+            group[0].status = Sample.Status.ABORTED
+        assert not await buffer.put(DataBufferInput(group, group))
+        assert buffer.buffered_group_count() == 0 and changed.is_set()
+        await _put(buffer, _make_finished_group(2))
+        assert buffer.buffered_group_count() == 1
+        changed.clear()
+        await _get_one(buffer)
+        assert buffer.buffered_group_count() == 0 and changed.is_set()
+
     @pytest.mark.parametrize(("factor", "rollout_batch_size", "expected"), [(1.5, 4, 6), (1.0, 3, 3), (2.0, 3, 6)])
     def test_the_capacity_is_the_floor_of_the_factor_times_the_rollout_batch_size(
         self, factor, rollout_batch_size, expected
