@@ -1,10 +1,15 @@
 """Qwen causal attention with detached episode memory and Blackwell varlen kernels."""
 
+import logging
+
 import torch
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
 from megatron.core.transformer.enums import AttnMaskType
 
+from miles_plugins.models import detached_fa4
 from miles_plugins.models.detached_memory import detached_attention, memory_segments
+
+logger = logging.getLogger(__name__)
 
 
 class QwenCausalDotProductAttention(TEDotProductAttention):
@@ -29,6 +34,9 @@ class QwenCausalDotProductAttention(TEDotProductAttention):
 
 
 class DetachedMemoryDotProductAttention(QwenCausalDotProductAttention):
+    _fa4_replay = None
+    _ambiguous_replay = object()
+
     def _fa4_kernels(self, query, key, value, attention_mask, attention_bias, attn_mask_type):
         if not (
             query.ndim == key.ndim == value.ndim == 3
@@ -94,24 +102,54 @@ class DetachedMemoryDotProductAttention(QwenCausalDotProductAttention):
             cls = DetachedMemoryDotProductAttention
             q, k, v, out, lse, cu, segment_cu = ctx.saved_tensors
             args = (q, k, v, out, cls._kernel_tensor(dout), lse)
-            grads = ctx.bwd(*args, **cls._kernel_args(cu, ctx.max_len, q.shape[-1]))
-            dq = grads[0]
+            episode_args = cls._kernel_args(cu, ctx.max_len, q.shape[-1])
             if segment_cu is None:
-                dk, dv = grads[1:3]
+                dq, dk, dv = ctx.bwd(*args, **episode_args)[:3]
             else:
-                # Full-episode out and LSE retain the prefix's softmax contribution.
-                # Restrict only the query/key pairs contributing to each KV gradient.
-                del grads
-                dk, dv = ctx.bwd(*args, **cls._kernel_args(segment_cu, ctx.segment_max, q.shape[-1]))[1:3]
+                # Both passes consume the full-episode output and softmax normalizer.
+                dq = detached_fa4.split_backward("dq", ctx.bwd, *args, **episode_args)[0]
+                segment_args = cls._kernel_args(segment_cu, ctx.segment_max, q.shape[-1])
+                dk, dv = detached_fa4.split_backward("dkdv", ctx.bwd, *args, **segment_args)[1:3]
             return dq, dk, dv, None, None, None, None, None
 
-    def _varlen(self, query, key, value, episodes, segments, kernels):
+    def _replay_forward(self, key, episodes, segments, fwd, raw_segments):
+        if self._fa4_replay is self._ambiguous_replay:
+            return fwd
+        cached, self._fa4_replay = self._fa4_replay, None
+        cached_key, (out, lse, ep, seg, cached_raw_segments) = cached
+        if cached_key == key and (
+            cached_raw_segments == raw_segments
+            if raw_segments is not None
+            else torch.equal(ep, episodes[0]) and torch.equal(seg, segments[0])
+        ):
+
+            def replay(*args, **kwargs):
+                return out, lse
+
+            return replay
+        logger.warning("Detached FA4 recompute inputs changed. Recomputing attention.")
+        return fwd
+
+    def _varlen(self, query, key, value, episodes, segments, kernels, *, raw_segments=None):
         q, k, v = (self._kernel_tensor(x) for x in (query, key, value))
+        fwd, bwd = kernels
+        detached = self.training and segments[0] is not None
+        cache_key = (q.shape, q.dtype, q.device, episodes[1], segments[1])
         if torch.is_grad_enabled():
-            out = self._Varlen.apply(q, k, v, *episodes, *segments, kernels)
+            if detached and self._fa4_replay is not None:
+                fwd = self._replay_forward(cache_key, episodes, segments, fwd, raw_segments)
+            out = self._Varlen.apply(q, k, v, *episodes, *segments, (fwd, bwd))
         else:
-            fwd, _ = kernels
-            out = fwd(q, k, v, **self._kernel_args(*episodes, q.shape[-1]), return_lse=False)[0]
+            layers = detached_fa4.capture_layers() if detached else None
+            if layers is not None and self._fa4_replay is not None:
+                # Multiple outstanding forwards of a shared layer cannot be distinguished by layout.
+                self._fa4_replay = self._ambiguous_replay
+                layers = None
+            result = fwd(q, k, v, **self._kernel_args(*episodes, q.shape[-1]), return_lse=layers is not None)
+            out = result[0]
+            if layers is not None:
+                layers.add(self)
+                self._fa4_replay = cache_key, (out.detach(), result[1].detach(), episodes[0], segments[0], raw_segments)
         return out.reshape(q.shape[0], -1)
 
     def forward(
@@ -157,7 +195,7 @@ class DetachedMemoryDotProductAttention(QwenCausalDotProductAttention):
 
         if kernels:
             episodes, diagonal = self._boundaries(segments, query.device)
-            return self._varlen(query, key, value, episodes, diagonal, kernels)
+            return self._varlen(query, key, value, episodes, diagonal, kernels, raw_segments=segments)
 
         # TE supports rectangular bottom-right causal SBHD directly. Converting
         # one segment to batch size one avoids adding a THD-specific mask enum

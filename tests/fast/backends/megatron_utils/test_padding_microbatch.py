@@ -236,3 +236,51 @@ def test_padded_optimizer_step_matches_unpadded_weighted_critic_step(cpu_state, 
     assert real_metrics[0]["keys"] == padded_metrics[0]["keys"]
     assert torch.equal(real_metrics[0]["values"], padded_metrics[0]["values"])
     assert padded_metrics[0]["values"][0] == (3 if per_token else 2)
+
+
+@pytest.mark.parametrize("forward_only,pp,overlap,role,chunks,graph,expected_cache", [
+    (False, 1, False, "critic", 1, "none", True),
+    (True, 1, False, "critic", 1, "none", False),
+    (False, 2, False, "critic", 1, "none", False),
+    (False, 1, True, "critic", 1, "none", False),
+    (False, 1, False, "actor", 1, "none", False),
+    (False, 1, False, "critic", 2, "none", False),
+    (False, 1, False, "critic", 1, "local", False),
+])
+def test_detached_fa4_cache_scope_and_microbatch_lifetime(monkeypatch, forward_only, pp, overlap, role, chunks, graph, expected_cache):
+    from miles.backends.megatron_utils import model as megatron
+    from miles_plugins.models import detached_fa4
+
+    args = make_args(
+        critic_context_mode="full_detach", loss_type="value_loss", data_pad_size_multiplier=1, enable_witness=False,
+        micro_batch_size=1, seq_length=2, decoder_seq_length=None, trainer_role=role,
+    )
+    monkeypatch.setattr(megatron.mpu, "get_pipeline_model_parallel_world_size", lambda: pp)
+    config = SimpleNamespace(overlap_moe_expert_parallel_comm=overlap, cuda_graph_impl=graph)
+    monkeypatch.setattr(megatron, "get_model_config", lambda _: config)
+    monkeypatch.setattr(megatron, "get_packed_seq_params", lambda *_: None)
+    monkeypatch.setattr(megatron, "get_batch", lambda iterator, *a, **kw: next(iterator))
+    layer = torch.nn.Identity()
+    layer._fa4_replay = None
+
+    def model(**kwargs):
+        assert layer._fa4_replay is None
+        capture = detached_fa4.capture_layers()
+        assert (capture is not None) == expected_cache
+        if capture is not None:
+            capture.add(layer)
+            layer._fa4_replay = torch.ones(1)
+        return kwargs["input_ids"]
+
+    def schedule(*, forward_step_func, data_iterator, model, num_microbatches, **kw):
+        # Simulate a layer whose backward did not consume the slot on either microbatch.
+        for _ in range(num_microbatches):
+            forward_step_func(data_iterator[0], model[0])
+        return []
+
+    monkeypatch.setattr(megatron, "get_forward_backward_func", lambda: schedule)
+    batch = {"tokens": torch.ones(2), "input_loss_masks": None, "multimodal_train_inputs": None}
+    batches = iter([batch, {**batch, "is_padding_microbatch": True}])
+    dumper = SimpleNamespace(wrap_forward_step=lambda fn: fn)
+    megatron.run_forward_backward_pass(args, dumper, [batches], [model] * chunks, 2, 1, forward_only=forward_only)
+    assert layer._fa4_replay is None and detached_fa4.capture_layers() is None

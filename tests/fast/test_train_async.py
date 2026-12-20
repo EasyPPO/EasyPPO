@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import runpy
+import threading
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,7 @@ from tests.fast.fixtures.driver_fakes import (
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.ray import placement_group as placement_group_mod
 from miles.ray import wiring
+from miles.ray.rollout import rollout_executor as executor_module
 from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
 from miles.utils.data import RolloutDataPack
@@ -231,63 +233,195 @@ async def test_async_checkpoint_publishes_only_after_complete_synchronous_saves(
         assert components.actor_model.trained == []
 
 
-@pytest.mark.parametrize("cpu_offload", [False, True])
+@pytest.mark.parametrize("use_critic,actor_offload,critic_offload,critic_only,expected", [
+    (True, False, True, 0, ["critic_train:1", "actor_train:1", "finish:rollout", "finish:actor", "finish:critic"]),
+    (True, True, False, 0, ["critic_train:1", "finish:actor", "actor_train:1", "finish:rollout", "finish:critic"]),
+    (True, True, False, 2, ["critic_train:1", "finish:rollout", "finish:actor", "finish:critic"]),
+    (True, True, True, 0, ["finish:critic", "critic_train:1", "finish:actor", "actor_train:1", "finish:rollout"]),
+    (True, True, True, 2, ["finish:critic", "critic_train:1", "finish:rollout", "finish:actor"]),
+    (False, True, True, 0, ["finish:actor", "actor_train:1", "finish:rollout"]),
+])
 @pytest.mark.parametrize("writer_fails", [False, True])
-async def test_joint_async_writer_overlaps_next_rollout(monkeypatch, tmp_path, cpu_offload, writer_fails):
+async def test_joint_async_writer_overlaps_next_rollout(
+    monkeypatch, tmp_path, use_critic, actor_offload, critic_offload, critic_only, expected, writer_fails
+):
     events = []
     args = _make_args(
-        num_rollout=2, use_critic=True, fully_async=True, use_rollout_logprobs=True,
-        async_save=True, optimizer_cpu_offload=cpu_offload, train_backend="megatron",
+        num_rollout=2, use_critic=use_critic, advantage_estimator="ppo", num_critic_only_steps=critic_only,
+        fully_async=True, use_rollout_logprobs=True,
+        async_save=True, optimizer_cpu_offload=actor_offload, critic_optimizer_cpu_offload=critic_offload,
+        train_backend="megatron", eval_interval=2, eval_uses_snapshots=False, skip_eval_before_train=True,
         max_keep=2, save_interval=1, save=str(tmp_path / "actor"), critic_save=str(tmp_path / "critic"),
     )
     components = _install_driver_fakes(monkeypatch, args, events)
     monkeypatch.setattr(train_async_driver, "remove_train_output_refs", lambda *_: None)
     monkeypatch.setattr(train_async_driver, "finalize_checkpoint", lambda _, step, keep: events.append(f"publish:{step}"))
 
+    # Measure exactly the time spent joining writers, excluding the intervening training.
+    now = 0
+    metrics = []
+    monkeypatch.setattr(train_async_driver, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(train_async_driver, "log_rollout_perf", lambda _, rid, **kw: metrics.append((rid, kw)))
+    monkeypatch.setattr(train_async_driver.EvalDispatcher, "flush_progress", lambda _: events.append("flush"))
+    monkeypatch.setattr(train_async_driver, "prepare_rollout_checkpoint", lambda *_: events.append("prepare_save"))
+    join_rollout = components.rollout_executor.finish_rollout_save
+
+    async def finish_rollout():
+        nonlocal now
+        now += 7
+        await join_rollout()
+
+    monkeypatch.setattr(components.rollout_executor, "finish_rollout_save", finish_rollout)
+
     def install_writer(model, role):
+        train = model.train
+
+        async def timed_train(*args, **kwargs):
+            nonlocal now
+            now += 800
+            return await train(*args, **kwargs)
+
+        monkeypatch.setattr(model, "train", timed_train)
+
         async def start(step):
             assert step == 0
             events.append(f"start:{role}")
             return role, "workers"
 
         async def finish(cell, workers):
+            nonlocal now
+            now += 2
             assert (cell, workers) == (role, "workers")
             events.append(f"finish:{role}")
-            if role == "critic" and writer_fails:
+            if writer_fails and role == ("critic" if use_critic else "actor"):
                 raise OSError("shard write failed")
 
         monkeypatch.setattr(model, "start_async_checkpoint", start, raising=False)
         monkeypatch.setattr(model, "finish_async_checkpoint", finish, raising=False)
 
     install_writer(components.actor_model, "actor")
-    install_writer(components.critic_model, "critic")
+    if use_critic:
+        install_writer(components.critic_model, "critic")
+    expected = ["generate_done:1", *expected, "publish:0"]
     if writer_fails:
         with pytest.raises(OSError, match="shard write failed"):
             await with_disposer(train_async_driver.train, args)
-        assert "publish:0" not in events
+        failing_join = "finish:critic" if use_critic else "finish:actor"
+        expected = expected[:expected.index(failing_join) + 1]
     else:
         await with_disposer(train_async_driver.train, args)
-        assert events.index("finish:rollout") < events.index("finish:critic") < events.index("publish:0") < events.index("actor_save:1")
-        assert events.index("critic_save:1") < events.index("publish:1")
-    assert events.index("start:critic") < events.index("generate_done:1") < events.index("finish:actor")
-    if cpu_offload:
-        assert "critic_train:1" not in events or events.index("finish:critic") < events.index("critic_train:1")
+        assert metrics == [(0, {"checkpoint_drain_wait_time": 11 if use_critic else 9})]
+        published = events.index("publish:0")
+        assert published < events.index("flush", published) < events.index("prepare_save", published)
+        assert published < events.index("executor_save:1") < events.index("actor_save:1") < events.index("publish:1")
+        if use_critic:
+            assert events.index("actor_save:1") < events.index("critic_save:1") < events.index("publish:1")
+        assert events.index("publish:1") < events.index("update_weights:1") < events.index("eval:1")
+    assert events.index("start:critic" if use_critic else "start:actor") < events.index("generate_done:1")
+    observed = {"generate_done:1", "critic_train:1", "actor_train:1", "finish:actor", "finish:critic", "finish:rollout", "publish:0"}
+    assert [event for event in events if event in observed] == expected
+
+
+@pytest.mark.parametrize("role", ["critic", "actor"])
+async def test_training_failure_drains_pending_rollout_writer_during_disposal(monkeypatch, tmp_path, role):
+    args = _make_args(
+        num_rollout=2, use_critic=True, use_rollout_logprobs=True, async_save=True,
+        optimizer_cpu_offload=True, critic_optimizer_cpu_offload=True, train_backend="megatron",
+        max_keep=2, save_interval=1, save=str(tmp_path / "actor"), critic_save=str(tmp_path / "critic"),
+    )
+    events = []
+    components = _install_driver_fakes(monkeypatch, args, events)
+    monkeypatch.setattr(train_async_driver, "remove_train_output_refs", lambda *_: None)
+    for model in (components.actor_model, components.critic_model):
+        monkeypatch.setattr(model, "start_async_checkpoint", AsyncMock(return_value=(model.role, "workers")), raising=False)
+        monkeypatch.setattr(model, "finish_async_checkpoint", AsyncMock(), raising=False)
+
+    executor = executor_module.RolloutExecutor.__new__(executor_module.RolloutExecutor)
+    executor.args = args
+    executor._disposed = False
+    executor.use_legacy_rollout_v1 = True
+    executor.data_source = executor.eval_generate_rollout = executor._metric_checker = None
+    monkeypatch.setattr(executor_module, "finish_tracking", lambda: None)
+    monkeypatch.setattr(executor_module.event_analyzer, "run_analysis_from_args", lambda _: None)
+    monkeypatch.setattr(executor_module.event_analyzer, "run_sample_ownership_analysis", lambda **_: None)
+    monkeypatch.setattr(executor_module, "log_rollout_perf", lambda *a, **kw: None)
+    monkeypatch.setattr(components.rollout_executor, "dispose", executor.dispose)
+
+    release_writer = threading.Event()
+    joining = asyncio.Event()
+
+    def write():
+        assert release_writer.wait(timeout=10)
+        events.append("writer_closed")
+        return 1.0
+
+    async def start_writer(rid, *, background):
+        assert background and rid == 0
+        executor._checkpoint_rollout_id = rid
+        executor._checkpoint_writer = asyncio.get_running_loop().run_in_executor(None, write)
+
+    join = executor.finish_rollout_save
+
+    async def finish():
+        joining.set()
+        await join()
+
+    monkeypatch.setattr(executor, "finish_rollout_save", finish)
+    monkeypatch.setattr(components.rollout_executor, "save", start_writer)
+    failing_model = getattr(components, f"{role}_model")
+    train = failing_model.train
+
+    async def fail(rid, *a, **kw):
+        if rid == 1:
+            assert not executor._checkpoint_writer.done()
+            raise RuntimeError("training failed")
+        return await train(rid, *a, **kw)
+
+    monkeypatch.setattr(failing_model, "train", fail)
+    driver = asyncio.create_task(with_disposer(train_async_driver.train, args))
+    try:
+        await asyncio.wait_for(joining.wait(), timeout=5)
+        assert not driver.done()
+    finally:
+        release_writer.set()
+    with pytest.raises(RuntimeError, match="training failed"):
+        await asyncio.wait_for(driver, timeout=5)
+    assert "writer_closed" in events and executor._checkpoint_writer is None
+    components.critic_model.finish_async_checkpoint.assert_awaited_once_with("critic", "workers")
+    if role == "actor":
+        components.actor_model.finish_async_checkpoint.assert_awaited_once_with("actor", "workers")
     else:
-        assert events.index("critic_train:1") < events.index("finish:actor")
+        components.actor_model.finish_async_checkpoint.assert_not_awaited()
 
 
-async def test_driver_publishes_completed_baseline_after_deferred_writers_join(monkeypatch, tmp_path):
+
+@pytest.mark.parametrize("cpu_offload", [False, True])
+async def test_driver_publishes_completed_baseline_after_deferred_writers_join(monkeypatch, tmp_path, cpu_offload):
     events = []
     args = _make_args(
         num_rollout=2, use_critic=True, use_rollout_logprobs=True, async_save=True, train_backend="megatron",
         max_keep=2, save_interval=1, save=str(tmp_path / "actor"), critic_save=str(tmp_path / "critic"),
-        eval_interval=9, eval_hf_dir=str(tmp_path), hf_checkpoint="base", checkpoint_commit_hook="test.commit",
+        optimizer_cpu_offload=cpu_offload, eval_interval=9, eval_hf_dir=str(tmp_path), hf_checkpoint="base", checkpoint_commit_hook="test.commit",
     )
     components = _install_driver_fakes(monkeypatch, args, events)
     monkeypatch.setattr(train_async_driver, "remove_train_output_refs", lambda *_: None)
     monkeypatch.setattr(train_async_driver, "finalize_checkpoint", lambda *_: None)
     writing = set()
     started, completed = asyncio.Event(), asyncio.Event()
+
+    save_rollout = components.rollout_executor.save
+
+    async def save(step, *, background):
+        if background:
+            writing.add("rollout")
+        await save_rollout(step, background=background)
+
+    async def finish_rollout():
+        writing.remove("rollout")
+        events.append("joined:rollout")
+
+    monkeypatch.setattr(components.rollout_executor, "save", save)
+    monkeypatch.setattr(components.rollout_executor, "finish_rollout_save", finish_rollout)
 
     async def evaluate(rollout_id, *, hf_dir, **kwargs):
         if hf_dir == "base":
@@ -320,6 +454,7 @@ async def test_driver_publishes_completed_baseline_after_deferred_writers_join(m
     monkeypatch.setattr("miles.ray.rollout.eval_dispatch.load_function", lambda _: commit)
     await asyncio.wait_for(with_disposer(train_async_driver.train, args), timeout=5)
     assert events.index("commit:False") < events.index("joined:critic") < events.index("commit:True")
+    assert events.index("actor_train:1") < events.index("joined:rollout") < events.index("commit:True")
     assert events.index("commit:True") < events.index("actor_save:1")
 
 

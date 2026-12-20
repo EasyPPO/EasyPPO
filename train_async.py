@@ -2,6 +2,8 @@ import asyncio
 import logging
 import os
 import time
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from miles.backends.training_utils.checkpoint.joint_checkpoint import (
     add_checkpoint_arguments,
@@ -25,7 +27,31 @@ from miles.utils.orchestration_utils import init_orchestration_script
 
 from miles.utils.tracking_utils.tracking import log_rollout_perf
 
+if TYPE_CHECKING:
+    from miles.ray.train.group import TrainerController
+
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _PendingCheckpoint:
+    rollout_id: int
+    model_cells: list[tuple["TrainerController", tuple[str, str]]]
+    model_drain_time: float = 0.0
+
+    async def drain_model(self, model: "TrainerController") -> None:
+        for index, (writer, cell) in enumerate(self.model_cells):
+            if writer is not model:
+                continue
+            started = time.monotonic()
+            await model.finish_async_checkpoint(*cell)
+            self.model_drain_time += time.monotonic() - started
+            self.model_cells.pop(index)
+            return
+
+    async def drain_models(self) -> None:
+        while self.model_cells:
+            await self.drain_model(self.model_cells[0][0])
 
 
 # The framework supports other asynchronous approaches such as fully async (see miles/rollout/fully_async_rollout.py).
@@ -94,13 +120,15 @@ async def train(args, *, disposer: Disposer):
             await model.offload()
         return cell
 
-    async def publish_pending(rollout_id, cells):
+    async def publish_pending(pending: _PendingCheckpoint):
         started = time.monotonic()
         await rollout_executor.finish_rollout_save()
-        for model, cell in zip((actor_model, critic_model), cells, strict=True):
-            await model.finish_async_checkpoint(*cell)
-        log_rollout_perf(args, rollout_id, checkpoint_drain_wait_time=time.monotonic() - started)
-        finalize_checkpoint(args, rollout_id, max_keep)
+        rollout_drain_time = time.monotonic() - started
+        await pending.drain_models()
+        log_rollout_perf(
+            args, pending.rollout_id, checkpoint_drain_wait_time=pending.model_drain_time + rollout_drain_time
+        )
+        finalize_checkpoint(args, pending.rollout_id, max_keep)
 
     async def offload_train():
         if args.use_critic:
@@ -131,6 +159,8 @@ async def train(args, *, disposer: Disposer):
         return
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
     pending_checkpoint = None
+    actor_cpu_offload = bool(getattr(args, "optimizer_cpu_offload", False))
+    critic_cpu_offload = actor_cpu_offload and bool(getattr(args, "critic_optimizer_cpu_offload", True))
     active_slots = args.fully_async and args.async_max_active_groups is not None
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         # Sync the last generation
@@ -154,33 +184,31 @@ async def train(args, *, disposer: Disposer):
             if has_next_rollout and not defer_next_drain:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
-        # The async writer may still reference CPU Adam tensors. Let the next
-        # rollout overlap disk I/O, then drain before training mutates them.
-        if pending_checkpoint is not None and getattr(args, "optimizer_cpu_offload", False):
-            await publish_pending(*pending_checkpoint)
-            pending_checkpoint = None
-
+        # Join each writer just before its optimizer can mutate the saved CPU tensors.
+        values = None
         if args.use_critic:
+            if pending_checkpoint is not None and critic_cpu_offload:
+                await pending_checkpoint.drain_model(critic_model)
             values = await critic_model.train(rollout_id, rollout_data_curr_ref.for_critic())
             if args.offload_train:
                 await critic_model.offload()
-            if rollout_id >= args.num_critic_only_steps:
-                await actor_model.train(rollout_id, rollout_data_curr_ref, external_data=values)
-                if args.offload_train:
-                    await actor_model.offload()
+        if not args.use_critic or rollout_id >= args.num_critic_only_steps:
+            if pending_checkpoint is not None and actor_cpu_offload:
+                await pending_checkpoint.drain_model(actor_model)
+            await actor_model.train(rollout_id, rollout_data_curr_ref, external_data=values)
+            if args.use_critic and args.offload_train:
+                await actor_model.offload()
+        if args.use_critic:
             remove_train_output_refs(values)
-        else:
-            await actor_model.train(rollout_id, rollout_data_curr_ref)
         remove_rollout_data_refs(args, rollout_data_curr_ref)
         if active_slots and not weight_update_due:
             await rollout_executor.release_trained_groups()
             if has_next_rollout and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
-        # The previous snapshot's CPU writers ran during rollout and training.
-        # Finish their collectives before another save or a Volume commit/reload.
+        # Join the rollout writer and any remaining model writers before a save or volume commit.
         if pending_checkpoint is not None:
-            await publish_pending(*pending_checkpoint)
+            await publish_pending(pending_checkpoint)
             pending_checkpoint = None
 
         eval_dispatcher.flush_progress()
@@ -222,10 +250,12 @@ async def train(args, *, disposer: Disposer):
                 prepare_rollout_checkpoint(args)
                 await rollout_executor.save(rollout_id, background=defer)
             actor_cell = await save_training_model(actor_model, rollout_id, force_sync, defer)
+            model_cells = [(actor_model, actor_cell)]
             if args.use_critic:
                 critic_cell = await save_training_model(critic_model, rollout_id, force_sync, defer)
+                model_cells.append((critic_model, critic_cell))
             if defer:
-                pending_checkpoint = (rollout_id, (actor_cell, critic_cell))
+                pending_checkpoint = _PendingCheckpoint(rollout_id, model_cells)
             elif max_keep > 0:
                 finalize_checkpoint(args, rollout_id, max_keep)
             else:

@@ -56,6 +56,7 @@ from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.tracking_utils.structured_log import log_structured
 from miles.utils.types import SampleLineage
 from miles.utils.volume_io import volume_access
+from miles_plugins.models.detached_fa4 import detached_fa4_recompute_cache
 
 from ...utils.misc import filter_keys
 from ..training_utils.parallel import get_parallel_state
@@ -463,7 +464,9 @@ def run_forward_backward_pass(
             (loss, num_elems, {"keys": list[str], "values": torch.Tensor}).
         """
 
-        # Get the batch.
+        # Never replay an unconsumed output from the preceding microbatch.
+        if clear_recompute_cache is not None:
+            clear_recompute_cache()
         batch = get_batch(
             data_iterator,
             [
@@ -554,7 +557,20 @@ def run_forward_backward_pass(
 
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
-    with torch.no_grad() if forward_only else nullcontext():
+    # A replay slot belongs to one eager critic microbatch at a time.
+    cache_enabled = (
+        not forward_only
+        and getattr(args, "critic_context_mode", None) == "full_detach"
+        and getattr(args, "trainer_role", "critic") == "critic"
+        and len(model) == 1
+        and mpu.get_pipeline_model_parallel_world_size() == 1
+        and not (config := get_model_config(model[0])).overlap_moe_expert_parallel_comm
+        and getattr(config, "cuda_graph_impl", "none") == "none"
+    )
+    with (
+        torch.no_grad() if forward_only else nullcontext(),
+        detached_fa4_recompute_cache() if cache_enabled else nullcontext() as clear_recompute_cache,
+    ):
         losses = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,

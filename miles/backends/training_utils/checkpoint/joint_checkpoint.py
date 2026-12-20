@@ -72,7 +72,8 @@ def recover_checkpoint(args) -> None:
             if match and int(match[1]) > rollout_id and path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
     for path in (actor_root / "rollout").iterdir() if (actor_root / "rollout").is_dir() else ():
-        if path.name.isdecimal() and int(path.name) > rollout_id and path.is_dir() and not path.is_symlink():
+        stale = path.name.startswith(".tmp-") or (path.name.isdecimal() and int(path.name) > rollout_id)
+        if stale and path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
 
 

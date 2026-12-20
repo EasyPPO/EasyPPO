@@ -6,7 +6,11 @@ image has no Megatron/TE/FLA. GPU tests exercise those actual kernels separately
 
 import ast
 import copy
+import logging
+import weakref
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field, make_dataclass
 from enum import Enum
 from pathlib import Path
@@ -19,6 +23,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from miles_plugins.models import detached_fa4
 from miles_plugins.models.detached_memory import (
     MemorySegment,
     detached_attention,
@@ -108,6 +113,8 @@ def _memory_attention():
             AttnMaskType=_Mask,
             memory_segments=memory_segments,
             detached_attention=detached_attention,
+            detached_fa4=detached_fa4,
+            logger=logging.getLogger(__name__),
         ),
     )
     return cls()
@@ -545,13 +552,21 @@ def _reference_varlen_kernels(calls):
     return forward, backward
 
 
+@pytest.mark.parametrize("cache_enabled", [False, True])
 @pytest.mark.parametrize("mode", ["values", "single_segment", "detached"])
 @pytest.mark.parametrize("stride", [1, 2])
-def test_varlen_checkpoint_matches_reference(monkeypatch, mode, stride):
+def test_varlen_checkpoint_matches_reference(monkeypatch, mode, stride, cache_enabled):
     detached = mode == "detached"
     layer = _memory_attention()
     calls = []
     monkeypatch.setattr(layer, "_fa4_kernels", lambda *args: _reference_varlen_kernels(calls))
+
+    def split(mode, native, *args, **kwargs):
+        dq, dk, dv = native(*args, **kwargs)
+        calls[-1] = (mode, kwargs["cu_seqlens_q"].tolist())
+        return (dq, None, None) if mode == "dq" else (None, dk, dv)
+
+    monkeypatch.setattr(detached_fa4, "split_backward", split)
     packed = _packed(((2, 1, 3), (3,), (2, 3)), padding=2)
     packed.cu_seqlens_kv = packed.cu_seqlens_q.clone()
     packed.max_seqlen_q = packed.max_seqlen_kv = 6
@@ -567,22 +582,159 @@ def test_varlen_checkpoint_matches_reference(monkeypatch, mode, stride):
     if detached:
         ref = detached_attention(*inputs, segments, _attention)
     else:
-        ref = torch.cat([_attention(*(x[a:b] for x in inputs)) for a, b in zip(episodes[:-1], episodes[1:])])
+        ref = torch.cat([_attention(*(x[a:b] for x in inputs)) for a, b in zip(episodes[:-1], episodes[1:], strict=True)])
     probe = torch.randn(ref.shape, dtype=ref.dtype, generator=generator)
     expected = torch.autograd.grad(ref, inputs, probe)
 
     def forward(*values):
         return layer(*values, None, _Mask.causal, packed_seq_params=packed)
 
-    replay = checkpoint(forward, *inputs, use_reentrant=True)
-    torch.testing.assert_close(replay, ref.flatten(1), rtol=1e-12, atol=1e-12)
-    replay.backward(probe.flatten(1))
+    with detached_fa4.detached_fa4_recompute_cache() if cache_enabled else nullcontext():
+        replay = checkpoint(forward, *inputs, use_reentrant=True)
+        torch.testing.assert_close(replay, ref.flatten(1), rtol=1e-12, atol=1e-12)
+        replay.backward(probe.flatten(1))
     for x, grad in zip(inputs, expected, strict=True):
         torch.testing.assert_close(x.grad, grad, rtol=1e-12, atol=1e-12)
     assert calls == [
-        ("fwd", False, episodes), ("fwd", True, episodes), ("bwd", episodes),
-        *([("bwd", [0, 2, 3, 6, 9, 11, 14, 16])] if detached else []),
+        *([] if cache_enabled and detached else [("fwd", False, episodes)]),
+        ("fwd", True, episodes),
+        ("dq" if detached else "bwd", episodes),
+        *([("dkdv", [0, 2, 3, 6, 9, 11, 14, 16])] if detached else []),
     ]
+
+
+def test_recompute_replays_each_microbatch_on_the_backward_thread(monkeypatch):
+    layer = _memory_attention()
+    calls = []
+    packed = _packed()
+    kernels = _reference_varlen_kernels(calls)
+    monkeypatch.setattr(layer, "_fa4_kernels", lambda *_: kernels)
+    monkeypatch.setattr(detached_fa4, "split_backward", lambda mode, native, *a, **kw: native(*a, **kw))
+
+    def forward(q, k, v):
+        return layer(q, k, v, None, _Mask.causal, packed_seq_params=packed)
+
+    with detached_fa4.detached_fa4_recompute_cache() as next_microbatch, ThreadPoolExecutor(1) as worker:
+        for _ in range(2):
+            next_microbatch()
+            inputs = [torch.randn(9, 2, 4, requires_grad=True) for _ in range(3)]
+            expected = forward(*inputs)
+            grads = torch.autograd.grad(expected.sum(), inputs)
+            calls.clear()
+            actual = checkpoint(forward, *inputs, use_reentrant=True)
+            worker.submit(actual.sum().backward).result()
+            torch.testing.assert_close(actual, expected)
+            for x, grad in zip(inputs, grads, strict=True):
+                torch.testing.assert_close(x.grad, grad)
+            assert [c[0] for c in calls] == ["fwd", "bwd", "bwd"]
+            assert layer._fa4_replay is None
+
+
+def test_recompute_cache_drops_unconsumed_microbatch_and_releases_tensors_on_exception(monkeypatch):
+    layer = _memory_attention()
+    calls = []
+    monkeypatch.setattr(layer, "_fa4_kernels", lambda *_: _reference_varlen_kernels(calls))
+    packed = _packed()
+
+    def forward():
+        x = torch.randn(9, 2, 4, requires_grad=True)
+        return layer(x, x, x, None, _Mask.causal, packed_seq_params=packed)
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with detached_fa4.detached_fa4_recompute_cache() as next_microbatch:
+            with torch.no_grad():
+                forward()
+            old_out = weakref.ref(layer._fa4_replay[1][0])
+            next_microbatch()
+            assert old_out() is None
+            # An uncheckpointed layer with identical boundaries must use its own inputs.
+            plain = forward()
+            assert plain.requires_grad and len(calls) == 2
+            with torch.no_grad():
+                forward()
+            stale_lse = weakref.ref(layer._fa4_replay[1][1])
+            raise RuntimeError("interrupted")
+
+    assert layer._fa4_replay is None and stale_lse() is None
+    with torch.no_grad():
+        forward()
+    layer.eval()
+    with detached_fa4.detached_fa4_recompute_cache(), torch.no_grad():
+        forward()
+        assert layer._fa4_replay is None
+    assert [call[1] for call in calls] == [True, True, True, False, False]
+
+
+def test_repeated_capture_of_shared_layer_falls_back_for_the_microbatch(monkeypatch):
+    layer = _memory_attention()
+    calls = []
+    kernels = _reference_varlen_kernels(calls)
+    monkeypatch.setattr(layer, "_fa4_kernels", lambda *_: kernels)
+    packed = _packed()
+    x = torch.randn(9, 2, 4, requires_grad=True)
+
+    def forward(x):
+        return layer(x, x, x, None, _Mask.causal, packed_seq_params=packed)
+
+    with detached_fa4.detached_fa4_recompute_cache():
+        with torch.no_grad():
+            first = forward(x)
+            second = forward(x + 10)
+        torch.testing.assert_close(forward(x), first)
+        torch.testing.assert_close(forward(x + 10), second)
+    assert [c[1] for c in calls] == [True, False, True, True]
+
+
+@pytest.mark.parametrize("mismatch", ["episode", "segment", "dtype", "max_length"])
+def test_recompute_cache_checks_inputs_before_replay(mismatch, caplog):
+    layer = _memory_attention()
+    x = torch.randn(6, 2, 4, requires_grad=True)
+    calls = []
+    kernels = _reference_varlen_kernels(calls)
+
+    def bounds(values):
+        cu = torch.tensor(values, dtype=torch.int32)
+        return cu, int(cu.diff().max())
+
+    ep, seg = bounds([0, 2, 6]), bounds([0, 1, 2, 4, 6])
+    with detached_fa4.detached_fa4_recompute_cache():
+        with torch.no_grad():
+            layer._varlen(x, x, x, ep, seg, kernels)
+        if mismatch == "episode":
+            ep = bounds([0, 4, 6])
+        elif mismatch == "segment":
+            seg = bounds([0, 2, 3, 4, 6])
+        elif mismatch == "dtype":
+            x = x.double()
+        else:
+            seg = (seg[0], seg[1] + 1)
+        # Distinct values make accidental reuse visible even if all shapes agree.
+        y = x + 10
+        actual = layer._varlen(y, y, y, ep, seg, kernels)
+        assert layer._fa4_replay is None
+    assert "Recomputing attention" in caplog.text and len(calls) == 2
+    expected = layer._varlen(y, y, y, ep, seg, kernels)
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("lengths,expected_calls", [(((2, 3), (3,)), 1), (((3, 2), (3,)), 2)])
+def test_replay_validates_host_segment_boundaries_without_tensor_comparisons(monkeypatch, lengths, expected_calls):
+    layer = _memory_attention()
+    calls = []
+
+    def fwd(q, k, v, **kwargs):
+        calls.append(kwargs["return_lse"])
+        return q.clone(), q.new_zeros(q.shape[1], q.shape[0])
+
+    monkeypatch.setattr(layer, "_fa4_kernels", lambda *_: (fwd, None))
+    monkeypatch.setattr(torch, "equal", lambda *_: pytest.fail("host validation called torch.equal"))
+    x = torch.randn(9, 2, 4, requires_grad=True)
+    with detached_fa4.detached_fa4_recompute_cache():
+        with torch.no_grad():
+            layer(x, x, x, None, _Mask.causal, packed_seq_params=_packed())
+        # Swapping 2 and 3 preserves both maximum lengths and episode boundaries.
+        layer(x, x, x, None, _Mask.causal, packed_seq_params=_packed(lengths))
+    assert len(calls) == expected_calls
 
 
 def test_linear_for_last_layer_marks_weight_and_bias_sequence_parallel():

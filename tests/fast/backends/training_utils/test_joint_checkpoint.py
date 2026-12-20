@@ -12,7 +12,7 @@ from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_
 from miles.ray.rollout.output_snapshotter import _RolloutExecutorOutputSnapshotter
 from miles.ray.rollout.rollout_executor import RolloutExecutor
 from miles.rollout.data_source import RolloutDataSource
-from miles.utils.simple_checkpointer import load_simple_checkpoint, save_simple_checkpoint
+from miles.utils.simple_checkpointer import atomic_save_folder, load_simple_checkpoint, save_simple_checkpoint
 from miles.utils.types import Sample
 
 
@@ -95,6 +95,53 @@ def test_rollback_keeps_matching_state_and_prunes_only_after_commit(tmp_path, mo
     assert Path(args.save, TRACKER).read_text().strip() == "14"
     assert not Path(args.save, "iter_0000019").exists()
     assert Path(compute_rollout_checkpoint_dir(args.save, rollout_id=14)).exists()
+
+
+@pytest.mark.parametrize("rollout_renamed", [False, True])
+def test_recover_after_both_model_writers_drain_before_joint_publication(tmp_path, rollout_renamed):
+    args = _args(tmp_path)
+    joint.recover_checkpoint(args)
+    _save(args, 4)
+    joint.finalize_checkpoint(args, 4, 2)
+
+    for root in (args.save, args.critic_save):
+        _model(root, 9)
+    rollout = compute_rollout_checkpoint_dir(args.save, rollout_id=9)
+    staging = rollout.parent / ".tmp-9-12345"
+    (rollout if rollout_renamed else staging).mkdir()
+    assert Path(args.save, joint.PPO_CHECKPOINT_TRACKER).read_text().strip() == "4"
+
+    joint.recover_checkpoint(args)
+    for root in (args.save, args.critic_save):
+        assert Path(root, TRACKER).read_text().strip() == "4"
+        assert not Path(root, "iter_0000009").exists()
+    assert not rollout.exists()
+    assert not staging.exists()
+    assert joint._checkpoint_exists(args, 4)
+    with atomic_save_folder(rollout) as retry:
+        (retry / "state.pt").write_bytes(b"retried")
+
+
+def test_recovery_only_removes_stale_rollout_directories(tmp_path):
+    args = _args(tmp_path)
+    joint.recover_checkpoint(args)
+    _save(args, 4)
+    joint.finalize_checkpoint(args, 4, 2)
+    complete = compute_rollout_checkpoint_dir(args.save, rollout_id=4)
+    staging = complete.parent / ".tmp-9-123"
+    staging.mkdir()
+    (staging / "partial").touch()
+    link = complete.parent / ".tmp-linked"
+    link.symlink_to(complete, target_is_directory=True)
+    other_file = complete.parent / ".tmp-file"
+    other_file.touch()
+
+    joint.recover_checkpoint(args)
+
+    assert not staging.exists()
+    assert link.is_symlink() and other_file.is_file()
+    assert joint._checkpoint_exists(args, 4)
+    assert (complete / "state.pt").read_bytes() == b"closed-rollout-state"
 
 
 @pytest.mark.parametrize("missing", ["actor", "critic", "rollout"])
