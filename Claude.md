@@ -516,7 +516,7 @@ python -m examples.easyppo.terminus_actor_summary "${TB_MODAL[@]}" --num-nodes 4
 **Standalone launcher.** From an authenticated Modal client, select 2, 4 or 8
 eight-GPU nodes and either `full_detach` or `actor-summary`. The launcher uses
 the selected environment's W&B secret (`wandb-personal` by default).
-`--action all` prepares the model and published 802-task AgentPick release,
+`--action all` prepares the model and 542-task csk4gby2 AgentPick dataset,
 validates the runtime, runs a sandbox preflight and submits training.
 
 ```bash

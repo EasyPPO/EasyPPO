@@ -279,6 +279,9 @@ def test_terminal_entrypoint_forwards_valid_topology(monkeypatch, nodes, mode, e
     terminus_ppo.main()
     args, = execute.call_args.args
     terminus_ppo.async_ppo._validate(args)
+    assert config.data_revision == "991152a47"
+    assert config.prompt_data == "/mnt/easyppo/data/terminal-agentpick-991152a47/harbor/agentpick-csk4gby2/train.jsonl"
+    assert args.prompt_data == config.prompt_data
     fields = ("trainer_num_nodes", "trainer_gpus_per_node", "rollout_num_gpus", "eval_num_gpus")
     recipe = config.manifest()["recipe"]
     assert tuple(recipe[k] for k in fields) == expected
@@ -582,15 +585,33 @@ def test_terminal_gpu_exit_owns_cleanup_even_when_training_fails(monkeypatch, tm
     assert events == (["reload", "cleanup", "commit"] if rank == 0 else ["reload", "commit"])
 
 
+def test_terminal_prepare_data_uses_canonical_agentpick_import(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from modal_launchers import terminal_runtime
+    from modal_launchers.terminal_config import TerminalConfig
+
+    config = TerminalConfig(run_id="prepare", mount=str(tmp_path))
+    run = Mock()
+    monkeypatch.setattr("huggingface_hub.snapshot_download", Mock())
+    monkeypatch.setattr(terminal_runtime.subprocess, "run", run)
+    monkeypatch.setattr(terminal_runtime, "check_data", Mock())
+
+    terminal_runtime.prepare_data(config)
+    run.assert_any_call(
+        ["python3", "scripts/make_miles_agentpick_data.py", "--tasks-dir", f"{config.data}/harbor"], check=True
+    )
+
+
 @pytest.mark.parametrize("failure", [None, "schema", "prompt"])
-def test_terminal_preflight_validates_all_tasks_and_preserves_failures(monkeypatch, tmp_path, failure):
+def test_terminal_preflight_validates_all_tasks_and_preserves_failures(monkeypatch, tmp_path, failure, capsys):
     import json
     from harbor.models.task import task as harbor_task
     from modal_launchers.terminal_runtime import check_data
 
     seen = []
     lock = Lock()
-    for filename, prefix, count in [("train.jsonl", "train", 802), ("tb21.eval.jsonl", "eval", 89)]:
+    for filename, prefix, count in [("train.jsonl", "train", 542), ("tb21.eval.jsonl", "eval", 89)]:
         rows = [{"prompt": f"{prefix}-{i}", "metadata": {"task_path": f"{prefix}-{i}"}} for i in range(count)]
         (tmp_path / filename).write_text("\n".join(json.dumps(row) for row in rows))
 
@@ -605,8 +626,9 @@ def test_terminal_preflight_validates_all_tasks_and_preserves_failures(monkeypat
     config = SimpleNamespace(data=str(tmp_path), prompt_data="train.jsonl")
     if failure is None:
         check_data(config)
+        assert "542 training and 89 evaluation" in capsys.readouterr().out
     else:
         message = "invalid task schema" if failure == "schema" else "Prepared prompt differs"
         with pytest.raises(ValueError, match=message):
             check_data(config)
-    assert len(seen) == len(set(seen)) == 891
+    assert len(seen) == len(set(seen)) == 631

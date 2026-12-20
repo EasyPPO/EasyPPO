@@ -20,7 +20,7 @@ def prepare_data(config):
     tasks = Path(config.data, "harbor")
     if not Path(config.prompt_data).exists():
         subprocess.run(
-            ["python3", "scripts/make_miles_agentpick_data.py", "--published-release", "--tasks-dir", str(tasks)],
+            ["python3", "scripts/make_miles_agentpick_data.py", "--tasks-dir", str(tasks)],
             check=True,
         )
     subprocess.run(
@@ -43,7 +43,7 @@ def check_data(config):
     from harbor.models.task.task import Task, strip_canary
 
     tasks = []
-    for relative, count in ((config.prompt_data, 802), ("tb21.eval.jsonl", 89)):
+    for relative, count in ((config.prompt_data, 542), ("tb21.eval.jsonl", 89)):
         rows = [json.loads(line) for line in Path(config.data, relative).read_text().splitlines()]
         if len(rows) != count:
             raise ValueError(f"Expected {count} tasks in {relative}, found {len(rows)}")
@@ -65,7 +65,7 @@ def check_data(config):
         failures = [error for error in pool.map(validate, tasks) if error is not None]
     if failures:
         raise ValueError("Invalid prepared tasks:\n" + "\n".join(failures))
-    print("Validated all 802 training and 89 evaluation task schemas and prompts", flush=True)
+    print("Validated all 542 training and 89 evaluation task schemas and prompts", flush=True)
 
 
 def check_manifest(config):

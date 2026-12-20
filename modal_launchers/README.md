@@ -54,8 +54,8 @@ recipe stages live trial files on node-local disk and publishes compressed
 archives, as described in Claude.md.
 The Terminal launcher enables FlashAttention 4 using the current Qwen attention
 adapter's causal-window fix; it overrides the older FrontierSmith image setting.
-The [task preparation helper](terminal_runtime.py) imports the published AgentPick
-release selected by the runbook, including its Dockerfiles and build context.
+The [task preparation helper](terminal_runtime.py) prepares the 542-task csk4gby2
+AgentPick dataset for Terminus training.
 The [Harbor adapter](../agentic_critic/harbor_terminal.py) allows extra time for
 concurrent VM provisioning while preserving task agent and verifier execution budgets.
 

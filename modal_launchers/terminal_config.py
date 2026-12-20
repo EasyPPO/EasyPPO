@@ -26,7 +26,7 @@ class TerminalConfig:
     max_keep: int = ScriptArgs.max_keep
     # Preemptible Modal jobs publish a recovery point after every completed batch.
     save_interval: int = 5
-    data_revision: str = "e2215165c"
+    data_revision: str = "991152a47"
     image: str = json.loads((Path(__file__).resolve().parents[1] / "release-lock.json").read_text())["base_image"]
 
     def __post_init__(self):
@@ -57,7 +57,7 @@ class TerminalConfig:
 
     @property
     def prompt_data(self):
-        return f"{self.data}/harbor/agentpick-802/train.jsonl"
+        return f"{self.data}/harbor/agentpick-csk4gby2/train.jsonl"
 
     @property
     def output(self):
