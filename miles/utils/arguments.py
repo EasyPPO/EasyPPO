@@ -5,6 +5,7 @@ import math
 import os
 import re
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -537,6 +538,19 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=json.loads,
                 default="{}",
                 help="Extra environment variables for training process, e.g. PyTorch memory management ones.",
+            )
+            parser.add_argument(
+                "--trainer-cpu-threads",
+                type=int,
+                default=None,
+                help=(
+                    "PyTorch intra-op CPU threads per trainer worker (>= 1). Also exports OMP_NUM_THREADS. "
+                    "Cannot be combined with OMP_NUM_THREADS in --train-env-vars. By default, --optimizer-cpu-offload "
+                    "divides available host/cgroup CPUs by --num-gpus-per-node, up to 48 per worker, preserving "
+                    "larger single-worker pools within budget. This overrides ambient OMP_NUM_THREADS from Ray "
+                    "or the image. Set OMP_NUM_THREADS in --train-env-vars to keep control of the pool. "
+                    "Without optimizer CPU offload, the process keeps its default."
+                ),
             )
             parser.add_argument(
                 "--train-memory-margin-bytes",
@@ -3582,6 +3596,25 @@ def _resolve_sample_ownership_check(args: argparse.Namespace) -> None:
         )
 
 
+def parse_train_env_vars(
+    train_env_vars: Mapping[str, Any] | str, *, trainer_cpu_threads: int | None = None
+) -> Mapping[str, Any]:
+    if isinstance(train_env_vars, str):
+        train_env_vars = json.loads(train_env_vars)
+    if not isinstance(train_env_vars, Mapping):
+        raise ValueError("--train-env-vars must be a mapping or a JSON object")
+    if trainer_cpu_threads is not None:
+        if trainer_cpu_threads < 1:
+            raise ValueError(f"--trainer-cpu-threads must be >= 1, got {trainer_cpu_threads}")
+        if "OMP_NUM_THREADS" in train_env_vars:
+            raise ValueError("Cannot set both --trainer-cpu-threads and OMP_NUM_THREADS in --train-env-vars")
+    return train_env_vars
+
+
+def validate_trainer_cpu_threads_args(args: argparse.Namespace) -> None:
+    parse_train_env_vars(args.train_env_vars, trainer_cpu_threads=getattr(args, "trainer_cpu_threads", None))
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -3598,6 +3631,7 @@ def miles_validate_args(args):
     if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
         raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
     validate_dashboard_args(args)
+    validate_trainer_cpu_threads_args(args)
 
     args.ft_components = _resolve_ft_components(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (

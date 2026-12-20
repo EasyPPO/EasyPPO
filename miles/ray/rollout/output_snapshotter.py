@@ -7,11 +7,103 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import numpy as np
+
 from miles.utils.simple_checkpointer import load_simple_checkpoint, save_simple_checkpoint
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
 _MAX_RETAINED_OUTPUTS = 3
+_SCALAR_LIST_FIELDS = frozenset(
+    {
+        "tokens",
+        "loss_mask",
+        "critic_tokens",
+        "critic_loss_mask",
+        "rollout_log_probs",
+        "teacher_log_probs",
+        "opd_reverse_kl",
+    }
+)
+_IMMUTABLE_SCALAR_TYPES = (bool, int, float, str, bytes)
+
+
+def _has_immutable_base(array: np.ndarray) -> bool:
+    base = array.base
+    while isinstance(base, np.ndarray):
+        if base.flags.writeable:
+            return False
+        base = base.base
+    return base is None or type(base) is bytes
+
+
+def _freeze_ndarray(array: np.ndarray) -> np.ndarray:
+    """Return a read-only numeric array that cannot be mutated through the caller or its base buffer."""
+    if not array.flags.writeable and _has_immutable_base(array):
+        return array
+    if array.base is None and array.flags.owndata:
+        array.setflags(write=False)
+        return array
+    copied = array.copy()
+    copied.setflags(write=False)
+    return copied
+
+
+def _clone_scalar_list(value: list, memo: dict[int, Any]) -> list:
+    if id(value) not in memo:
+        memo[id(value)] = value.copy()
+    return memo[id(value)]
+
+
+def _clone_critic_segments(segments: list, memo: dict[int, Any]) -> list:
+    if id(segments) in memo:
+        return memo[id(segments)]
+    cloned = memo[id(segments)] = segments.copy()
+    for index, segment in enumerate(segments):
+        # Seed the shared memo for the two list[int] fields. Deepcopy then copies only
+        # the segment containers and any additional mutable metadata they carry.
+        if type(segment) is dict and id(segment) not in memo:
+            for key in ("tokens", "loss_mask"):
+                value = segment.get(key)
+                if type(value) is list:
+                    _clone_scalar_list(value, memo)
+        cloned[index] = copy.deepcopy(segment, memo)
+    return cloned
+
+
+def _clone_sample(sample: Any, memo: dict[int, Any]) -> Any:
+    if id(sample) in memo:
+        return memo[id(sample)]
+    if type(sample) is not Sample:
+        return copy.deepcopy(sample, memo)
+    cloned = memo[id(sample)] = copy.copy(sample)
+    for name, value in cloned.__dict__.items():
+        if value is None or type(value) in _IMMUTABLE_SCALAR_TYPES or isinstance(value, enum.Enum):
+            continue
+        if name in _SCALAR_LIST_FIELDS and type(value) is list:
+            cloned.__dict__[name] = _clone_scalar_list(value, memo)
+        elif name == "critic_segments" and type(value) is list:
+            cloned.__dict__[name] = _clone_critic_segments(value, memo)
+        elif type(value) is np.ndarray and not value.dtype.hasobject:
+            cloned.__dict__[name] = _freeze_ndarray(value)
+        else:
+            cloned.__dict__[name] = copy.deepcopy(value, memo)
+    return cloned
+
+
+def _clone_entry(entry: "_OutputSnapshotEntry") -> "_OutputSnapshotEntry":
+    """Isolate a snapshot entry without deep-walking millions of scalar list elements or copying large arrays.
+
+    Standalone numeric ``np.ndarray`` fields on ``Sample`` (e.g. ``rollout_routed_experts``) are marked read-only in
+    place and shared; views backed by writable buffers and all other mutable fields are copied.
+    """
+    memo: dict[int, Any] = {}
+    if type(entry.data) is list:
+        data = memo[id(entry.data)] = []
+        data.extend(_clone_sample(item, memo) for item in entry.data)
+    else:
+        data = copy.deepcopy(entry.data, memo)
+    return _OutputSnapshotEntry(data=data, metadata=copy.deepcopy(entry.metadata, memo), phase=entry.phase)
 
 
 class _RolloutExecutorOutputSnapshotter:
@@ -28,7 +120,7 @@ class _RolloutExecutorOutputSnapshotter:
             "a replayed batch must not be captured again"
         )
 
-        self._snapshots[key] = copy.deepcopy(
+        self._snapshots[key] = _clone_entry(
             _OutputSnapshotEntry(data=data, metadata=metadata, phase=_OutputSnapshotPhase.CAPTURED)
         )
         captured = [one for one, entry in self._snapshots.items() if entry.phase is _OutputSnapshotPhase.CAPTURED]
@@ -56,7 +148,7 @@ class _RolloutExecutorOutputSnapshotter:
         ), f"rollout {rollout_id} of trainer model {trainer_model_id} was already replayed"
 
         self._snapshots[key] = replace(entry, phase=_OutputSnapshotPhase.REPLAYED)
-        return copy.deepcopy(entry)
+        return _clone_entry(entry)
 
     def requeue_loaded_batches(self, requeue: Callable[[list[Sample]], bool]) -> None:
         # Each migrated batch prepends to the FIFO; migrate newest first to preserve replay order.

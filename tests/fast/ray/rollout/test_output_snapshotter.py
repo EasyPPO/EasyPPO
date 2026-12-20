@@ -1,6 +1,7 @@
 from argparse import Namespace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from miles.ray.rollout.output_snapshotter import _MAX_RETAINED_OUTPUTS, _RolloutExecutorOutputSnapshotter
@@ -153,6 +154,154 @@ class TestRolloutExecutorOutputSnapshotter:
         resumed.load(tmp_path)
 
         assert resumed.get(trainer_model_id=None, rollout_id=3).data == [Sample(index=7, tokens=[1])]
+
+    def test_scalar_lists_and_ndarrays_are_isolated_without_copying_owned_arrays(self, tmp_path: Path) -> None:
+        """Scalar lists are shallow-copied; owned numeric arrays are frozen and shared; writable views are copied."""
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
+        owned = np.arange(6, dtype=np.uint8).reshape(2, 3).copy()
+        raw_bytes = np.array([10, 20, 30], dtype=np.int32).tobytes()
+        bytes_view = np.frombuffer(raw_bytes, dtype=np.int32).reshape(1, 3)
+        backing = np.arange(8, dtype=np.float32)
+        writable_view = backing[2:6].reshape(2, 2)
+        ro_backing = np.arange(4, dtype=np.int32)
+        ro_view_of_writable = ro_backing[1:3]
+        ro_view_of_writable.setflags(write=False)
+        obj_arr = np.array([{"k": "v"}], dtype=object)
+
+        sample = Sample(
+            index=1,
+            tokens=[1, 2],
+            loss_mask=[0, 1],
+            rollout_log_probs=[-0.5],
+            teacher_log_probs=[-0.4],
+            opd_reverse_kl=[0.1],
+            rollout_routed_experts=owned,
+            rollout_indexer_topk=bytes_view,
+            rollout_topk_log_probs=writable_view,
+            rollout_topk_token_ids=ro_view_of_writable,
+            metadata={"nested": [1], "obj": obj_arr},
+        )
+        snapshotter.capture(trainer_model_id=None, rollout_id=5, data=[sample], metadata={"m": [1]})
+
+        # Owned numeric arrays and bytes-backed read-only views are shared zero-copy and immutable.
+        captured = snapshotter._snapshots[(None, 5)].data[0]
+        assert captured.rollout_routed_experts is owned
+        assert not owned.flags.writeable
+        with pytest.raises(ValueError, match="read-only"):
+            owned[0, 0] = 99
+        assert captured.rollout_indexer_topk is bytes_view
+        assert not bytes_view.flags.writeable
+
+        # Views backed by a writable buffer (even read-only views) are copied and frozen so base writes stay isolated.
+        backing[:] = -1.0
+        ro_backing[:] = -9
+        np.testing.assert_array_equal(captured.rollout_topk_log_probs, np.array([[2.0, 3.0], [4.0, 5.0]], np.float32))
+        assert not captured.rollout_topk_log_probs.flags.writeable
+        assert captured.rollout_topk_token_ids is not ro_view_of_writable
+        np.testing.assert_array_equal(captured.rollout_topk_token_ids, np.array([1, 2], np.int32))
+        assert not captured.rollout_topk_token_ids.flags.writeable
+
+        # Scalar lists and nested/object metadata are isolated from caller mutations.
+        sample.tokens.append(99)
+        sample.loss_mask.append(0)
+        sample.rollout_log_probs.append(-9.0)
+        sample.teacher_log_probs.append(-9.0)
+        sample.opd_reverse_kl.append(9.0)
+        sample.metadata["nested"].append(2)
+        obj_arr[0]["k"] = "mutated"
+
+        snapshotter.save(tmp_path)
+        restored = _RolloutExecutorOutputSnapshotter(args=_args())
+        restored.load(tmp_path)
+        replayed = restored.get(trainer_model_id=None, rollout_id=5).data[0]
+        assert replayed.tokens == [1, 2]
+        assert replayed.loss_mask == [0, 1]
+        assert replayed.rollout_log_probs == [-0.5]
+        assert replayed.teacher_log_probs == [-0.4]
+        assert replayed.opd_reverse_kl == [0.1]
+        assert replayed.metadata["nested"] == [1]
+        assert replayed.metadata["obj"][0]["k"] == "v"
+        np.testing.assert_array_equal(replayed.rollout_routed_experts, np.arange(6, dtype=np.uint8).reshape(2, 3))
+        assert not replayed.rollout_routed_experts.flags.writeable
+
+    def test_capture_does_not_visit_individual_critic_tokens_or_mask_entries(self) -> None:
+        class CountedInt(int):
+            __slots__ = ()
+
+            def __deepcopy__(self, memo):
+                pytest.fail("capture visited a scalar inside a critic list")
+
+        sample = Sample()
+        sample.critic_tokens = [CountedInt(17), CountedInt(23)]
+        sample.critic_loss_mask = [CountedInt(1), CountedInt(0)]
+        segment = {"tokens": [CountedInt(17)], "loss_mask": [CountedInt(1)]}
+        sample.critic_segments = [segment, dict(segment)]
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
+        snapshotter.capture(trainer_model_id=None, rollout_id=0, data=[sample], metadata={})
+
+        (captured,) = snapshotter._snapshots[(None, 0)].data
+        first, second = captured.critic_segments
+        assert first is not second
+        for key in ("tokens", "loss_mask"):
+            assert first[key] is second[key]
+            assert first[key] is not segment[key]
+
+    def test_shared_critic_episode_is_isolated_on_capture_and_replay(self, tmp_path: Path) -> None:
+        tokens, mask = [17, 23], [0, 1]
+        extra = {"turns": [{"scores": [0.5]}]}
+        segment = {"tokens": tokens, "loss_mask": mask, "response_start": 1, "extra": extra}
+        segments = [segment]
+        samples = [Sample(index=i) for i in range(3)]
+        for i, sample in enumerate(samples):
+            sample.critic_tokens = tokens
+            sample.critic_loss_mask = mask
+            sample.critic_span = (i, i + 1)
+            sample.critic_memory_exact = True
+            # The third sibling has its own segment list and shares the segment dict.
+            sample.critic_segments = segments if i < 2 else [segment]
+
+        def check_episode(rows: list[Sample]) -> None:
+            first, second, third = rows
+            assert first.critic_segments is second.critic_segments
+            assert third.critic_segments is not first.critic_segments
+            (shared,) = first.critic_segments
+            assert shared is third.critic_segments[0]
+            for i, row in enumerate(rows):
+                assert row.critic_tokens is shared["tokens"]
+                assert row.critic_loss_mask is shared["loss_mask"]
+                assert row.critic_span == (i, i + 1)
+                assert row.critic_memory_exact is True
+            assert shared == {
+                "tokens": [17, 23],
+                "loss_mask": [0, 1],
+                "response_start": 1,
+                "extra": {"turns": [{"scores": [0.5]}]},
+            }
+
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
+        snapshotter.capture(trainer_model_id=None, rollout_id=8, data=samples, metadata={"segment": segment})
+        tokens.clear()
+        mask.append(1)
+        segment["response_start"] = 0
+        extra["turns"][0]["scores"].clear()
+        segments.clear()
+        samples[0].critic_memory_exact = False
+        captured = snapshotter._snapshots[(None, 8)]
+        check_episode(captured.data)
+        assert captured.metadata["segment"] is captured.data[0].critic_segments[0]
+
+        snapshotter.save(tmp_path)
+        restored = _RolloutExecutorOutputSnapshotter(args=_args())
+        restored.load(tmp_path)
+        replayed = restored.get(trainer_model_id=None, rollout_id=8)
+        check_episode(replayed.data)
+        assert replayed.metadata["segment"] is replayed.data[0].critic_segments[0]
+        replayed.data[0].critic_tokens.clear()
+        replayed.data[1].critic_loss_mask.clear()
+        replayed.metadata["segment"]["extra"]["turns"].clear()
+        replayed.data[2].critic_segments[0].clear()
+        replayed.data[1].critic_segments.clear()
+        check_episode(restored._snapshots[(None, 8)].data)
 
 
 class TestCheckpointProgressPruning:

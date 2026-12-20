@@ -243,6 +243,11 @@ def _compute_spec_trainer(
 
 
 def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str) -> dict[str, str]:
+    # arguments imports this module for trainer-controller address validation.
+    from miles.utils.arguments import parse_train_env_vars
+
+    trainer_cpu_threads = getattr(args, "trainer_cpu_threads", None)
+    train_env_vars = parse_train_env_vars(args.train_env_vars, trainer_cpu_threads=trainer_cpu_threads)
     env_vars = {
         # because sglang will always set NCCL_CUMEM_ENABLE to 0
         # we need also set it to 0 to prevent nccl error.
@@ -251,8 +256,10 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
         "NVSHMEM_DISABLE_NCCL": os.environ.get("NVSHMEM_DISABLE_NCCL", "1"),
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES": fp8_scales,
         **{name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST},
-        **args.train_env_vars,
+        **train_env_vars,
     }
+    if trainer_cpu_threads is not None:
+        env_vars["OMP_NUM_THREADS"] = str(trainer_cpu_threads)
 
     if source_patcher_config := args.dumper_source_patcher_config_train:
         env_vars["DUMPER_SOURCE_PATCHER_CONFIG"] = source_patcher_config

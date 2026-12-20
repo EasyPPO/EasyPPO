@@ -172,6 +172,7 @@ class TestInitRunsExactlyOnce:
             distributed_backend="nccl",
             distributed_timeout_minutes=1,
             fsdp_cpu_offload=False,
+            num_gpus_per_node=8,
         )
         actor = _ActorWithoutReloadSupport.__new__(_ActorWithoutReloadSupport)
         actor._init_once = InitOnce("TrainRayActor")
