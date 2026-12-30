@@ -221,16 +221,18 @@ async def run_trial(
     else:
         agent = AgentConfig(import_path=agents[agent_protocol])
     metadata = task_metadata or {}
-    timeout_floor = min_agent_timeout_sec
-    if evaluation and metadata.get("dataset") == "terminal-bench-2.1":
-        timeout_floor = max(7200, timeout_floor or 0)
-    if timeout_floor is not None or max_agent_timeout_sec is not None:
+    tb21_eval = evaluation and metadata.get("dataset") == "terminal-bench-2.1"
+    if tb21_eval or min_agent_timeout_sec is not None or max_agent_timeout_sec is not None:
         with _trial_files(environment, task_path):
             task_config = HarborTaskConfig.model_validate_toml((task_path / "task.toml").read_text())
         timeout = task_config.agent.timeout_sec
         if timeout is not None:
-            if timeout_floor is not None:
-                timeout = max(timeout, timeout_floor)
+            if tb21_eval:
+                # Give timed TB2.1 trials a common budget to bound the eval tail.
+                # A stricter caller cap still applies below.
+                timeout = 90 * 60
+            elif min_agent_timeout_sec is not None:
+                timeout = max(timeout, min_agent_timeout_sec)
             if max_agent_timeout_sec is not None:
                 timeout = min(timeout, max_agent_timeout_sec)
             agent.override_timeout_sec = timeout

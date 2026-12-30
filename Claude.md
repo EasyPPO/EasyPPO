@@ -707,6 +707,12 @@ to 2 with sequence parallelism. Rollout and evaluation use one GPU per engine.
 Set trainer capacity with `--trainer-num-nodes`, `--trainer-gpus-per-node`
 and `--tensor-model-parallel-size`. Reserve evaluation GPUs with `--eval-num-gpus`.
 
+**TB2.1 evaluation timeouts.** For tasks with an agent timeout in `task.toml`,
+[Harbor evaluation](agentic_critic/harbor_terminal.py) uses 5,400 seconds
+(90 minutes) per attempt on both Docker and Modal. A shorter caller cap
+still applies. Tasks without a timeout keep Harbor's default behavior.
+Setup, verification and cleanup can extend the total trial duration.
+
 **Sandbox concurrency and host sizing.** Set the cluster-wide training cap with
 `--async-max-concurrent-samples`. Training admits whole groups of 12.
 `--eval-trials-per-gpu` limits concurrent trials and SGLang requests per eval

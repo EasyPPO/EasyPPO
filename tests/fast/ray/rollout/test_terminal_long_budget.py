@@ -749,8 +749,20 @@ async def test_training_xml_rejects_before_first_action_and_after_five_unusable_
             await turn(warning)
 
 
-@pytest.mark.parametrize("task_timeout,expected", [(900, 7200), (12000, 12000), (None, None)])
-async def test_tb21_timeout_resolved_by_harbor(monkeypatch, tmp_path, task_timeout, expected):
+@pytest.mark.parametrize(
+    "dataset,task_timeout,caller_cap,expected",
+    [
+        ("terminal-bench-2.1", 900, None, 5400),
+        ("terminal-bench-2.1", 5400, None, 5400),
+        ("terminal-bench-2.1", 7200, None, 5400),
+        ("terminal-bench-2.1", 12000, None, 5400),
+        ("terminal-bench-2.1", 12000, 3600, 3600),
+        ("terminal-bench-2.1", None, None, None),
+        ("other", 900, None, 2400),
+        ("other", 12000, None, 12000),
+    ],
+)
+async def test_eval_timeout_resolved_by_harbor(monkeypatch, tmp_path, dataset, task_timeout, caller_cap, expected):
     from harbor.trial.trial import Trial
     from agentic_critic.harbor_terminal import run_trial
     from tests.agentic_critic.test_terminal_data import make_task
@@ -773,9 +785,11 @@ async def test_tb21_timeout_resolved_by_harbor(monkeypatch, tmp_path, task_timeo
         return SimpleNamespace(exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 1.0}))
 
     monkeypatch.setattr(Trial, "run", inspect)
-    _, rewards, _ = await run_trial(task_path=task, trials_dir=tmp_path / "trials", environment="docker",
-                                    task_metadata={"dataset": "terminal-bench-2.1"}, tokenizer=Tokenizer(),
-                                    decode=None, config=TerminalConfig(), agent_protocol="terminus-2", evaluation=True)
+    _, rewards, _ = await run_trial(
+        task_path=task, trials_dir=tmp_path / "trials", environment="docker",
+        task_metadata={"dataset": dataset}, tokenizer=Tokenizer(), decode=None, config=TerminalConfig(),
+        agent_protocol="terminus-2", evaluation=True, min_agent_timeout_sec=2400, max_agent_timeout_sec=caller_cap,
+    )
     assert rewards == {"reward": 1.0}
 
 
