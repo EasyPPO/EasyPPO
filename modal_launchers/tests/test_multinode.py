@@ -284,6 +284,7 @@ def test_terminal_entrypoint_forwards_valid_topology(monkeypatch, nodes, mode, e
     assert args.prompt_data == config.prompt_data
     fields = ("trainer_num_nodes", "trainer_gpus_per_node", "rollout_num_gpus", "eval_num_gpus")
     recipe = config.manifest()["recipe"]
+    assert recipe["num_rollout"] == args.num_rollout == 250
     assert tuple(recipe[k] for k in fields) == expected
     assert tuple(getattr(args, k) for k in fields) == expected
 

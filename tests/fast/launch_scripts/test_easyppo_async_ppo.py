@@ -382,7 +382,7 @@ def test_terminus_launch(monkeypatch, tmp_path, mode, arch, flash, nodes, train_
     assert "--keep-old-actor" not in args and "--use-rollout-logprobs" in args
     assert "--filter-truncated-in-actor-loss" not in args and "--skip-eval-before-train" not in args
     assert args.count("--normalize-advantages") == 1
-    expected = {"--lr": 2e-6, "--prompt-data": "train.jsonl", "--num-rollout": 150, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 184320, "--critic-max-tokens-per-gpu": 256000,
+    expected = {"--lr": 2e-6, "--prompt-data": "train.jsonl", "--num-rollout": 250, "--num-critic-only-steps": 30, "--max-tokens-per-gpu": 184320, "--critic-max-tokens-per-gpu": 256000,
                 "--global-batch-size": 384, "--rollout-batch-size": 32, "--n-samples-per-prompt": 12,
                 "--async-max-concurrent-samples": 600, "--async-data-buffer-capacity-factor": 5, "--max-weight-staleness": 5,
                 "--async-initial-active-groups": 64, "--async-max-active-groups": 160,
@@ -463,6 +463,7 @@ def test_terminus_docker_launch(monkeypatch, num_nodes, override, volume_lock):
         return argv[argv.index(flag) + 1]
 
     assert "--terminal-cpu-only" in argv and value("--terminal-environment") == "docker"
+    assert value("--num-rollout") == "250"
     assert argv.count("--pin-rollout-manager-to-head") == int(bool(volume_lock) or override)
     assert value("--eval-max-concurrent-trials-per-gpu") == value("--eval-sglang-max-running-requests") == ("32" if override else "16")
     assert int(value("--async-max-concurrent-samples")) == (256 if override else 64 * num_nodes)
